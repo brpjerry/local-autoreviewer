@@ -78,7 +78,7 @@ def requeue_for_service(conn, cfg, job, *, now, token_owner):
         # smart choice; hand back the poller's own smart-selected agent and fallback unless another job covers it.
         covered = conn.execute(
             "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=? AND id!=?"
-            f" AND NOT {db.TRIAL_SQL} AND status NOT IN ('cancelled', 'superseded')",
+            f" AND NOT {db.TRIAL_SQL} AND handed_to_fallback=0 AND status NOT IN ('cancelled', 'superseded')",
             (job["repo"], job["number"], job["head_sha"], job["base_ref"], job["id"], db.FOREGROUND)).fetchone()
         agent, fallback, _why = repo_cfg.smart_reviewer.choose(row["body"] or "")
     else:
@@ -179,7 +179,8 @@ def ingest(conn, cfg, event, *, now, token_owner):
             if smart:
                 covered = conn.execute(
                     "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=?"
-                    f" AND NOT {db.TRIAL_SQL} AND status NOT IN ('cancelled', 'superseded') LIMIT 1",
+                    f" AND NOT {db.TRIAL_SQL} AND handed_to_fallback=0 AND status NOT IN ('cancelled', 'superseded')"
+                    " LIMIT 1",
                     (repo, event.number, event.head_sha, event.base_ref, db.FOREGROUND)).fetchone()
                 if covered is not None:
                     continue

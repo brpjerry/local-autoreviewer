@@ -176,6 +176,7 @@ class ArgvTests(unittest.TestCase):
             argv = inv.argv
             prompt_file = Path(paths.context) / "review.schema.prompt.md"
             self.assertEqual(prompt_file.read_text(encoding="utf-8"), "secret PR title and guidance")
+            self.assertEqual(prompt_file.parent.stat().st_mode & 0o777, 0o700)  # owner-only context dir
             self.assertNotIn("secret PR title", " ".join(argv))  # never exposed in process list
             self.assertEqual(argv[0], "agy")
             self.assertEqual(argv[argv.index("--mode") + 1], "plan")

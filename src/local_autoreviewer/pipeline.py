@@ -170,6 +170,7 @@ def _finish_outcome(conn, svc, job, outcome):
             reason = outcome.reason
             final = outcome.status not in db.ACTIVE
             fb_id = lock_handle = None
+            handed = False
             try:
                 with db.transaction(conn):
                     if foreground:
@@ -181,6 +182,7 @@ def _finish_outcome(conn, svc, job, outcome):
                                                 fallback),
                             fallback_agent=None)
                         if fb_id:
+                            handed = True
                             db.update_job(conn, fb_id, status="running", started_at=svc.now())
                             lock_handle = hold_foreground_lock(svc.state, fb_id)
                             reason = f"{reason}; falling back to {fallback} (job {fb_id})"
@@ -201,8 +203,12 @@ def _finish_outcome(conn, svc, job, outcome):
                                                     job["base_ref"], fallback),
                                 fallback_agent=None)
                             if fb_id:
+                                handed = True
                                 reason = f"{reason}; falling back to {fallback} (job {fb_id})"
-                    db.update_job(conn, job["id"], status=outcome.status, reason=reason[:1000] if reason else reason,
+                        else:
+                            handed = True
+                    db.update_job(conn, job["id"], status=outcome.status, handed_to_fallback=int(handed),
+                                  reason=reason[:1000] if reason else reason,
                                   **({"finished_at": svc.now()} if final else {}), **outcome.fields)
                     _settle_round(conn, svc, job["id"], outcome.status, reason, outcome.fields)
             except BaseException:

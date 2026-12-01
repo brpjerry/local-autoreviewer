@@ -373,9 +373,47 @@ class SmartReviewerLifecycleTests(EnvTestCase):
             self.assertIn(f"falling back to codex (job {fb_id})", rows[0]["reason"])
             self.assertEqual((rows[1]["id"], rows[1]["agent"], rows[1]["status"], rows[1]["fallback_agent"]),
                              (fb_id, "codex", "running", None))
+            self.assertEqual(rows[0]["handed_to_fallback"], 1)
+
+            # A poll defers to the active foreground fallback; if the fallback is then abandoned,
+            # the skipped primary (handed_to_fallback=1) must NOT stop requeue_for_service!
+            poll_mod.poll(svc)
+            pipeline.abandon(svc, [fb_id], "interrupted")
+            rows = self.jobs(svc)
+            self.assertEqual(len(rows), 3)
+            self.assertEqual((rows[2]["agent"], rows[2]["status"], rows[2]["source"], rows[2]["fallback_agent"]),
+                             ("claude", "queued", "poll", "codex"))
         finally:
             for fb_id, _fallback, lock_handle in created:
                 pipeline.release_foreground_lock(self.state, fb_id, lock_handle)
+
+    # Bugs caught: 0, False positives: 0
+    def test_cancelled_fallback_allows_reopen_review_on_same_head(self):
+        svc = self.make_smart_svc()
+        head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
+        self.github.set_pr(1, head, body="From: Gemini 4 Neon\n\nChange.")
+        poll_mod.poll(svc)
+        (primary,) = self.jobs(svc)
+
+        claude = make_agent(svc.config.agents["claude"], self.state)
+        self.plan_limits[claude.limits_key()] = [Limit("weekly", 95.0, self.clock() + 3600)]
+        conn = svc.connect()
+        with db.transaction(conn):
+            db.update_job(conn, primary["id"], status="running", started_at=self.clock())
+        conn.close()
+        self.assertEqual(pipeline.run_job(svc, primary["id"], pipeline.CancelToken()), "skipped")
+        self.assertEqual(self.jobs(svc)[0]["handed_to_fallback"], 1)
+
+        # PR converts to draft (cancelling queued fallback codex), then becomes ready_for_review on the same head.
+        self.github.set_pr(1, head, draft=True, body="From: Gemini 4 Neon\n\nChange.")
+        poll_mod.poll(svc)
+        self.assertEqual(self.jobs(svc)[1]["status"], "cancelled")
+        self.github.set_pr(1, head, draft=False, body="From: Gemini 4 Neon\n\nChange.")
+        poll_mod.poll(svc)
+        rows = self.jobs(svc)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual((rows[2]["agent"], rows[2]["status"], rows[2]["fallback_agent"]),
+                         ("claude", "queued", "codex"))
 
     # Bugs caught: 0, False positives: 0
     def test_static_repo_poll_does_not_request_pr_bodies(self):

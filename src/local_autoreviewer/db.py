@@ -101,9 +101,11 @@ MIGRATIONS = [
     ALTER TABLE jobs ADD COLUMN new_code INTEGER NOT NULL DEFAULT 0;
     """,
     # 8: smart reviewer choice: fallback agent to run if the chosen reviewer is skipped for plan usage limits,
-    # and the PR body as polled (so cancelling a foreground review can restore the poller's smart choice).
+    # whether a quota-skipped primary handed off to that fallback, and the PR body as polled (so cancelling a
+    # foreground review can restore the poller's smart choice).
     """
     ALTER TABLE jobs ADD COLUMN fallback_agent TEXT;
+    ALTER TABLE jobs ADD COLUMN handed_to_fallback INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE prs ADD COLUMN body TEXT NOT NULL DEFAULT '';
     """,
 ]

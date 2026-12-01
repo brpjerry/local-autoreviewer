@@ -81,7 +81,8 @@ class AgyAgent:
     def invocation(self, *, unit, paths, prompt, session_id, schema=None):
         schema = Path(schema or review.schema_path())
         prompt_path = Path(paths.context) / f"{schema.stem}.prompt.md"
-        prompt_path.parent.mkdir(parents=True, exist_ok=True)
+        prompt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        prompt_path.parent.chmod(0o700)
         prompt_path.write_text(prompt, encoding="utf-8")
         argv = [
             self.cfg.command,

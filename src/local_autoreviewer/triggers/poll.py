@@ -89,7 +89,8 @@ def poll_repo(conn, svc, repo_cfg, now, prs, gone):
             " head_changed_at, last_seen_at) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)",
             (repo, number, int(pr["isDraft"]), pr["headRefOid"], pr["baseRefName"], pr_author(pr),
              pr.get("title") or "", now, now))
-    known = {row["number"]: row for row in conn.execute("SELECT * FROM prs WHERE repo=?", (repo,))}
+    known = {row["number"]: row for row in conn.execute(
+        "SELECT number, state, is_draft, head_sha, base_ref, head_changed_at FROM prs WHERE repo=?", (repo,))}
     bootstrap_key = f"bootstrapped:{repo.lower()}"
     review_existing = db.kv_get(conn, bootstrap_key) is not None or svc.config.service.bootstrap == "review"
     produced = []
