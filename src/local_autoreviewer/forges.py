@@ -139,8 +139,10 @@ class Forges:
     def resolve_thread(self, thread_id):  # only GitHub lists threads to resolve (see Forgejo.review_threads)
         return self.github.resolve_thread(thread_id)
 
-    def list_open_prs(self, repo, limit=500):
+    def list_open_prs(self, repo, limit=500, *, include_body=False):
         client, name = self._route(repo)
+        if include_body and client is self.github:
+            return client.list_open_prs(name, limit=limit, include_body=True)
         return client.list_open_prs(name, limit=limit)
 
     def pr_view(self, repo, number):

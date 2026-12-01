@@ -19,7 +19,7 @@ min_limit_left = 10        # percent of each plan usage limit (5-hour, weekly, .
 # max_attempts = 3
 
 [defaults]                 # every [[repo]] inherits these and may override any of them
-agents = ["claude", "codex"]
+# agents = ["claude", "codex"]  # built-in default (leave commented if using [defaults.smart_reviewer])
 authors = ["@token-owner"] # "@token-owner" = the account the token for the repo's forge belongs to
 project_docs = true        # give the agent the base branch's CLAUDE.md/AGENTS.md as reference
 max_changed_files = 300    # files the diff shows changes to (not excluded or deleted ones)

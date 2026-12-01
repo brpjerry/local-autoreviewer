@@ -10,7 +10,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-PR_LIST_FIELDS = "number,headRefOid,baseRefName,baseRefOid,isDraft,author,title,body,updatedAt"
+PR_LIST_FIELDS = "number,headRefOid,baseRefName,baseRefOid,isDraft,author,title,updatedAt"
 PR_VIEW_FIELDS = "number,state,headRefOid,baseRefName,baseRefOid,isDraft,author,title,body,url"
 MARKER_PREFIX = "<!-- local-autoreviewer "
 
@@ -195,9 +195,10 @@ class GitHub:
                 raise GitHubError(f"unparseable token expiry {value!r}")
         return None
 
-    def list_open_prs(self, repo, limit=500):
+    def list_open_prs(self, repo, limit=500, *, include_body=False):
+        fields = PR_LIST_FIELDS + (",body" if include_body else "")
         return self._json(["pr", "list", "-R", repo, "--state", "open", "--limit", str(limit),
-                           "--json", PR_LIST_FIELDS])
+                           "--json", fields])
 
     def pr_view(self, repo, number):
         return self._json(["pr", "view", str(number), "-R", repo, "--json", PR_VIEW_FIELDS])

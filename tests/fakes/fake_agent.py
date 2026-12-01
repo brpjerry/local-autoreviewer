@@ -114,6 +114,9 @@ def main():
     agy = any(arg.startswith("-p=") for arg in argv)
     if agy:
         prompt = next(arg[3:] for arg in argv if arg.startswith("-p="))
+        prefix = "Read and follow the review instructions in "
+        if prompt.startswith(prefix):
+            prompt = Path(prompt.removeprefix(prefix)).read_text(encoding="utf-8")
     with open(log, "a") as handle:
         handle.write(json.dumps({"argv": argv, "env": sorted(os.environ), "cwd": os.getcwd(),
                                  "prompt": prompt, "pid": os.getpid()}) + "\n")

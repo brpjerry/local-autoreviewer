@@ -70,5 +70,5 @@ def missing_flags(argv, flags, env):
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return list(flags)
-    text = proc.stdout + proc.stderr
-    return [flag for flag in flags if flag not in text]
+    advertised = set(re.findall(r"(?<![\w-])--?[\w-]+", proc.stdout + "\n" + proc.stderr))
+    return [flag for flag in flags if flag not in advertised]

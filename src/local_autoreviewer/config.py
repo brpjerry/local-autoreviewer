@@ -17,8 +17,7 @@ AGENTS = ("claude", "codex", "opencode", "agy")  # the agent types: each has a f
 # An agent is one of the types, or a further reviewer of a type named "<type>-<name>" (e.g. "codex-sol"),
 # with its own model and effort. Its type alone picks the adapter, so the locked flags still apply.
 _AGENT_NAME_RE = re.compile(rf"({'|'.join(AGENTS)})(-[a-z0-9]+)*")  # fullmatch
-_FROM_LINE_RE = re.compile(r"^\s*(?:[*_`]{1,2})?from\s*:(?:[*_`]{1,2})?\s*(.+?)\s*(?:[*_`]{1,2})?\s*$",
-                           re.IGNORECASE)
+_FROM_LINE_RE = re.compile(r"^\s*(\*{1,2}|_{1,2}|`{1,2})?from\s*:", re.IGNORECASE)
 TOKEN_OWNER = "@token-owner"
 _REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")  # on GitHub: owner/name
 _FORGEJO_REPO_RE = re.compile(r"^([A-Za-z0-9.-]+(?::\d+)?)/[A-Za-z0-9_.-]+/[A-Za-z0-9._-]+$")  # host/owner/name
@@ -71,7 +70,13 @@ def extract_from_tag(body):
         match = _FROM_LINE_RE.match(line)
         if not match:
             return None
-        sender = match.group(1).strip()
+        sender = line[match.end():].strip()
+        marker = match.group(1)
+        if marker:
+            if sender.startswith(marker):
+                sender = sender.removeprefix(marker).lstrip()
+            else:
+                sender = sender.removesuffix(marker).rstrip()
         return sender or None
     return None
 

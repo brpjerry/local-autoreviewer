@@ -230,34 +230,13 @@ def cmd_review(args):
         while index < len(owned):
             job_id = owned[index]
             index += 1
-            limit_skipped = False
 
-            def mark_limit_skip():
-                nonlocal limit_skipped
-                limit_skipped = True
+            def on_fallback(fb_id, fallback, lock_handle, *, skipped_id=job_id):
+                locks[fb_id] = lock_handle
+                owned.append(fb_id)
+                notify(f"job {skipped_id}: skipped due to usage limits; falling back to {fallback} (job {fb_id})")
 
-            pipeline.run_foreground(svc, job_id, notify=notify, on_limit_skip=mark_limit_skip)
-            if limit_skipped:
-                conn = svc.connect()
-                try:
-                    job = db.get_job(conn, job_id)
-                    fallback = job["fallback_agent"] if job else None
-                    if fallback and fallback != job["agent"] and fallback in cfg.agents:
-                        notify(f"job {job_id} [{job['agent']}]: skipped due to usage limits; falling back to "
-                               f"{fallback}")
-                        with db.transaction(conn):
-                            rerun = db.next_rerun(conn, job["repo"], job["number"], job["head_sha"], job["base_ref"],
-                                                  fallback)
-                            fb_id = db.insert_job(conn, repo=job["repo"], number=job["number"],
-                                                  head_sha=job["head_sha"], base_ref=job["base_ref"], agent=fallback,
-                                                  model=cfg.agents[fallback].model, source=db.FOREGROUND,
-                                                  not_before=svc.now(), now=svc.now(), post=bool(job["post"]),
-                                                  rerun=rerun, fallback_agent=None)
-                            db.update_job(conn, fb_id, status="running", started_at=svc.now())
-                            locks[fb_id] = pipeline.hold_foreground_lock(svc.state, fb_id)
-                        owned.append(fb_id)
-                finally:
-                    conn.close()
+            pipeline.run_foreground(svc, job_id, notify=notify, on_fallback=on_fallback)
         for job_id in owned:  # a review that waited for one of the others, which then failed or was cancelled
             pipeline.finish_waiting(svc, job_id, notify=notify)
         merged = pipeline.preview_round(svc, owned, title=pr.get("title", "")) if not args.post else None

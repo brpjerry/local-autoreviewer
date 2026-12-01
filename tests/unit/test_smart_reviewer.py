@@ -32,6 +32,8 @@ class FromTagExtractionTests(unittest.TestCase):
             ("**From: Claude Opus 5.5**\nBody", "Claude Opus 5.5"),
             ("*from:* neon\r\nMore text", "neon"),
             ("`From:` Opus 5.5", "Opus 5.5"),
+            ("From: custom_model_v1_", "custom_model_v1_"),  # trailing '_' preserved when there was no opener
+            ("From: model" + " " * 2000 + "suffix", "model" + " " * 2000 + "suffix"),  # linear time on padded line
             ("Intro sentence.\nFrom: Gemini 4 Neon", None),  # must be first non-empty line
             ("", None),
             ("   \n  \n", None),
@@ -63,6 +65,16 @@ class FromTagExtractionTests(unittest.TestCase):
             "repo": [{"name": REPO}],
         })
         self.assertEqual(same_cfg.repo(REPO).smart_reviewer.choose("From: custom")[:2], ("codex", None))
+
+        # Overlapping rules: first matching rule wins.
+        overlap_cfg = config.parse({
+            "defaults": {"smart_reviewer": {"fallback": "codex", "rules": [
+                {"match": "opus", "agent": "agy"},
+                {"match": "claude", "agent": "opencode"},
+            ]}},
+            "repo": [{"name": REPO}],
+        })
+        self.assertEqual(overlap_cfg.repo(REPO).smart_reviewer.choose("From: Claude Opus 5.5")[:2], ("agy", "codex"))
 
 
 class SmartReviewerLifecycleTests(EnvTestCase):
@@ -251,6 +263,135 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual((rows[1]["agent"], rows[1]["status"], rows[1]["source"], rows[1]["fallback_agent"]),
                          ("claude", "queued", "poll", "codex"))
+
+    # Bugs caught: 0, False positives: 0
+    def test_force_rerun_while_fallback_active_and_after_failed_fallback(self):
+        svc = self.make_smart_svc()
+        head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
+        self.github.set_pr(1, head, body="From: Gemini 4 Neon\n\nChange.")
+        poll_mod.poll(svc)
+        (primary,) = self.jobs(svc)
+
+        # Primary hits plan limit -> fallback codex is queued.
+        claude = make_agent(svc.config.agents["claude"], self.state)
+        self.plan_limits[claude.limits_key()] = [Limit("weekly", 95.0, self.clock() + 3600)]
+        conn = svc.connect()
+        with db.transaction(conn):
+            db.update_job(conn, primary["id"], status="running", started_at=self.clock())
+        conn.close()
+        self.assertEqual(pipeline.run_job(svc, primary["id"], pipeline.CancelToken()), "skipped")
+        self.assertEqual(len(self.jobs(svc)), 2)
+
+        # While fallback codex is still active (queued), `enqueue --force` must NOT start a second review.
+        force_event = events.PrEvent(repo=REPO, number=1, action="opened", head_sha=head, base_ref="main",
+                                     is_draft=False, author=OWNER, source="manual", force=True,
+                                     pr_body="From: Gemini 4 Neon")
+        conn = svc.connect()
+        with db.transaction(conn):
+            self.assertEqual(events.ingest(conn, svc.config, force_event, now=self.clock(), token_owner=OWNER), [])
+            # Simulate the earlier fallback failing/skipping terminally.
+            db.update_job(conn, self.jobs(svc)[1]["id"], status="failed", reason="transient failure")
+            created = events.ingest(conn, svc.config, force_event, now=self.clock(), token_owner=OWNER)
+        conn.close()
+        self.assertEqual(len(created), 1)
+
+        # Running the forced primary while Claude is still over quota must queue a NEW codex fallback.
+        conn = svc.connect()
+        with db.transaction(conn):
+            db.update_job(conn, created[0], status="running", started_at=self.clock())
+        conn.close()
+        self.assertEqual(pipeline.run_job(svc, created[0], pipeline.CancelToken()), "skipped")
+        rows = self.jobs(svc)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual((rows[-1]["agent"], rows[-1]["status"], rows[-1]["rerun"]), ("codex", "queued", 1))
+
+    # Bugs caught: 0, False positives: 0
+    def test_cancelled_explicit_override_restores_pollers_smart_choice_and_fallback(self):
+        svc = self.make_smart_svc()
+        head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
+        self.github.set_pr(1, head, body="From: Gemini 4 Neon\n\nChange.")
+
+        # Explicit foreground `--agent opencode` (not in smart_reviewer.all_agents!) suppresses the poll.
+        conn = svc.connect()
+        with db.transaction(conn):
+            fg_id = db.insert_job(conn, repo=REPO, number=1, head_sha=head, base_ref="main", agent="opencode",
+                                  model="", source=db.FOREGROUND, not_before=self.clock(), now=self.clock(),
+                                  post=True, fallback_agent=None)
+            db.update_job(conn, fg_id, status="running", started_at=self.clock())
+        conn.close()
+        poll_mod.poll(svc)
+        self.assertEqual(len(self.jobs(svc)), 1)
+
+        # Abandoning the explicit opencode job hands back the poller's smart-selected claude + fallback codex!
+        pipeline.abandon(svc, [fg_id], "interrupted")
+        rows = self.jobs(svc)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual((rows[1]["agent"], rows[1]["status"], rows[1]["source"], rows[1]["fallback_agent"]),
+                         ("claude", "queued", "poll", "codex"))
+
+        # A later cancelled job must NOT hide that active claude job during smart dedup.
+        conn = svc.connect()
+        with db.transaction(conn):
+            later_cancelled = db.insert_job(conn, repo=REPO, number=1, head_sha=head, base_ref="main",
+                                            agent="opencode", model="", source="manual", not_before=self.clock(),
+                                            now=self.clock(), post=True, rerun=1)
+            db.update_job(conn, later_cancelled, status="cancelled", reason="cancelled")
+            event = events.PrEvent(repo=REPO, number=1, action="opened", head_sha=head, base_ref="main",
+                                   is_draft=False, author=OWNER, source="manual", pr_body="From: Gemini 4 Neon")
+            self.assertEqual(events.ingest(conn, svc.config, event, now=self.clock(), token_owner=OWNER), [])
+        conn.close()
+
+    # Bugs caught: 0, False positives: 0
+    def test_foreground_fallback_is_created_and_locked_atomically_on_limit_skip(self):
+        svc = self.make_smart_svc()
+        head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
+        self.github.set_pr(1, head, body="From: Gemini 4 Neon\n\nChange.")
+        conn = svc.connect()
+        with db.transaction(conn):
+            fg_id = db.insert_job(conn, repo=REPO, number=1, head_sha=head, base_ref="main", agent="claude",
+                                  model="opus", source=db.FOREGROUND, not_before=self.clock(), now=self.clock(),
+                                  post=True, fallback_agent="codex")
+            db.update_job(conn, fg_id, status="running", started_at=self.clock())
+        conn.close()
+        claude = make_agent(svc.config.agents["claude"], self.state)
+        self.plan_limits[claude.limits_key()] = [Limit("weekly", 95.0, self.clock() + 3600)]
+        created = []
+
+        def on_fallback(fb_id, fallback, lock_handle):
+            created.append((fb_id, fallback, lock_handle))
+            # While lock_handle is held, orphaned_foreground sees it as owned (False).
+            with pipeline.orphaned_foreground(self.state, fb_id) as orphaned:
+                self.assertFalse(orphaned)
+
+        try:
+            self.assertEqual(pipeline.run_foreground(svc, fg_id, on_fallback=on_fallback), "skipped")
+            self.assertEqual(len(created), 1)
+            fb_id, fallback, lock_handle = created[0]
+            self.assertEqual(fallback, "codex")
+            rows = self.jobs(svc)
+            self.assertEqual(len(rows), 2)
+            self.assertIn(f"falling back to codex (job {fb_id})", rows[0]["reason"])
+            self.assertEqual((rows[1]["id"], rows[1]["agent"], rows[1]["status"], rows[1]["fallback_agent"]),
+                             (fb_id, "codex", "running", None))
+        finally:
+            for fb_id, _fallback, lock_handle in created:
+                pipeline.release_foreground_lock(self.state, fb_id, lock_handle)
+
+    # Bugs caught: 0, False positives: 0
+    def test_static_repo_poll_does_not_request_pr_bodies(self):
+        cfg = make_config(self.tmp, agents=("claude", "codex"), service={"bootstrap": "review"})
+        svc = self.services(cfg)
+        self.github.set_pr(1, "a" * 40, body="From: Gemini 4 Neon")
+        seen = []
+        orig = self.github.list_open_prs
+
+        def spy(repo, limit=500, *, include_body=False):
+            seen.append(include_body)
+            return orig(repo, limit=limit, include_body=include_body)
+
+        self.github.list_open_prs = spy
+        poll_mod.poll(svc)
+        self.assertEqual(seen, [False])
 
     # Bugs caught: 0, False positives: 0
     def test_config_check_displays_smart_reviewer(self):

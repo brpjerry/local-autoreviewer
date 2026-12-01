@@ -79,13 +79,17 @@ class AgyAgent:
                 "Shell commands, file edits, web access and MCP tools are denied; use file tools only to read code.")
 
     def invocation(self, *, unit, paths, prompt, session_id, schema=None):
+        schema = Path(schema or review.schema_path())
+        prompt_path = Path(paths.context) / f"{schema.stem}.prompt.md"
+        prompt_path.parent.mkdir(parents=True, exist_ok=True)
+        prompt_path.write_text(prompt, encoding="utf-8")
         argv = [
             self.cfg.command,
             *self._locked_flags(paths),
             "--output-format", "json",
-            "--json-schema", str(schema or review.schema_path()),
+            "--json-schema", str(schema),
             *self._model_flags(),
-            f"-p={prompt}",
+            f"-p=Read and follow the review instructions in {prompt_path}",
         ]
         return Invocation(
             argv=argv, cwd=paths.worktree, env=agent_env(), stdin=b"",
@@ -116,8 +120,8 @@ class AgyAgent:
             },
         )
         if run.returncode != 0 or data.get("status") != "SUCCESS":
-            message = str(data.get("error") or data.get("response") or data.get("status")
-                          or tail(f"{paths.out}/agent.stderr") or f"exit {run.returncode}")
+            message = str(data.get("error") or data.get("response") or tail(f"{paths.out}/agent.stderr")
+                          or data.get("status") or f"exit {run.returncode}")
             result.error_kind = classify_error(message)
             result.error = message[:2000]
             return result

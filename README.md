@@ -167,8 +167,8 @@ The known gap is that Codex **can read outside the checkout**. Set `[agents.code
 - `resume` reopens a review's session in that home, environment and config, not yours.
 
 **Antigravity (`agy`)** runs `agy --mode plan --sandbox --add-dir <context>` with session-only `--settings` fixed in code (`agentMode: "plan"`, `enableTerminalSandbox: true`, `toolPermission: "request-review"`, empty `allow`/`ask`, and explicit deny rules for `command(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)` and `mcp(*)`):
-- shell commands, file writes, web access and MCP tools are denied;
-- like Codex, its file-reading tool **can read outside the checkout**, so reviews are scanned for credentials before posting.
+- shell commands and file writes are denied (and web/MCP tools are in the deny list); the review prompt itself is passed via a file in the job's private context directory rather than on the command line;
+- like Codex, its file-reading tool **can read outside the checkout**, so reviews are scanned for credentials (including Google OAuth token patterns) before posting.
 
 **The checkout:**
 - The PR's own agent files are deleted: `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.claude/`, `.codex/`, `.agents/`, `.agent/`, `_agents/`, `_agent/`, `.opencode/`, `.mcp.json` and `opencode.json(c)`, case-insensitively, at any depth. The base branch's `CLAUDE.md`/`AGENTS.md` can be passed along as reference text (`project_docs`).

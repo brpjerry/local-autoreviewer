@@ -149,8 +149,12 @@ class FakeGitHub:
     def owner(self, repo):  # a Forgejo repo's token owner (forges.Forges.owner): owners by host, else ours
         return self.owners.get(repo.split("/", 1)[0], self.login)
 
-    def list_open_prs(self, repo, limit=500):
-        return [dict(pr) for (r, _), pr in self.prs.items() if r == repo and pr["state"] == "OPEN"]
+    def list_open_prs(self, repo, limit=500, *, include_body=False):
+        listed = [dict(pr) for (r, _), pr in self.prs.items() if r == repo and pr["state"] == "OPEN"]
+        if not include_body:
+            for pr in listed:
+                pr.pop("body", None)
+        return listed
 
     def pr_view(self, repo, number):
         return dict(self.prs[(repo, number)])

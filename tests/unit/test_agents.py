@@ -168,28 +168,34 @@ class ArgvTests(unittest.TestCase):
     # Bugs caught: 0, False positives: 0
     def test_agy_locked_flags_and_settings(self):
         import json
+        from pathlib import Path
         agy = agy_agent()
-        inv = agy.invocation(unit="u", paths=PATHS, prompt="-p look here", session_id=None)
-        argv = inv.argv
-        self.assertEqual(argv[0], "agy")
-        self.assertEqual(argv[argv.index("--mode") + 1], "plan")
-        self.assertIn("--sandbox", argv)
-        self.assertEqual(argv[argv.index("--add-dir") + 1], PATHS.context)
-        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
-        self.assertIn("--json-schema", argv)
-        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-high")
-        self.assertEqual(argv[argv.index("--effort") + 1], "high")
-        self.assertEqual(argv[-1], "-p=-p look here")  # attached to -p= so leading '-' can't confuse flags
-        self.assertNotIn("--dangerously-skip-permissions", argv)
-        self.assertEqual(inv.cwd, PATHS.worktree)
-        self.assertEqual(inv.stdin, b"")
-        settings = json.loads(argv[argv.index("--settings") + 1])
-        self.assertEqual(settings["agentMode"], "plan")
-        self.assertIs(settings["enableTerminalSandbox"], True)
-        self.assertEqual(settings["toolPermission"], "request-review")
-        self.assertEqual(settings["permissions"]["allow"], [])
-        self.assertTrue({"command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"}
-                        <= set(settings["permissions"]["deny"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = JobPaths(root=tmp, worktree=f"{tmp}/repo", context=f"{tmp}/context", out=f"{tmp}/out")
+            inv = agy.invocation(unit="u", paths=paths, prompt="secret PR title and guidance", session_id=None)
+            argv = inv.argv
+            prompt_file = Path(paths.context) / "review.schema.prompt.md"
+            self.assertEqual(prompt_file.read_text(encoding="utf-8"), "secret PR title and guidance")
+            self.assertNotIn("secret PR title", " ".join(argv))  # never exposed in process list
+            self.assertEqual(argv[0], "agy")
+            self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+            self.assertIn("--sandbox", argv)
+            self.assertEqual(argv[argv.index("--add-dir") + 1], paths.context)
+            self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+            self.assertIn("--json-schema", argv)
+            self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-high")
+            self.assertEqual(argv[argv.index("--effort") + 1], "high")
+            self.assertEqual(argv[-1], f"-p=Read and follow the review instructions in {prompt_file}")
+            self.assertNotIn("--dangerously-skip-permissions", argv)
+            self.assertEqual(inv.cwd, paths.worktree)
+            self.assertEqual(inv.stdin, b"")
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            self.assertEqual(settings["agentMode"], "plan")
+            self.assertIs(settings["enableTerminalSandbox"], True)
+            self.assertEqual(settings["toolPermission"], "request-review")
+            self.assertEqual(settings["permissions"]["allow"], [])
+            self.assertTrue({"command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"}
+                            <= set(settings["permissions"]["deny"]))
 
     # Bugs caught: 0, False positives: 0
     def test_agy_further_reviewer_and_resume_env(self):
@@ -198,11 +204,12 @@ class ArgvTests(unittest.TestCase):
         base = agy_agent()
         self.assertIs(type(neon), type(base))
         self.assertEqual(neon._locked_flags(PATHS), base._locked_flags(PATHS))
-        with mock.patch.dict(os.environ, SECRET_ENV, clear=True):
-            env = neon.invocation(unit="u", paths=PATHS, prompt="p", session_id=None).env
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, SECRET_ENV, clear=True):
+            paths = JobPaths(root=tmp, worktree=f"{tmp}/repo", context=f"{tmp}/context", out=f"{tmp}/out")
+            env = neon.invocation(unit="u", paths=paths, prompt="p", session_id=None).env
             for key in ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "OTHER_AGENT_TOKEN", "ANTHROPIC_API_KEY"):
                 self.assertNotIn(key, env)
-            resume_argv, resume_env = neon.resume_interactive(paths=PATHS, session_id="conv-1")
+            resume_argv, resume_env = neon.resume_interactive(paths=paths, session_id="conv-1")
         self.assertEqual(resume_argv, ["agy", "--resume", "conv-1"])
         self.assertNotIn("GH_TOKEN", resume_env)
 
@@ -507,6 +514,15 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(result.error_kind, "rate_limit")
         self.assertIn("Usage limit reached", result.error)
 
+        # Generic ERROR envelope with empty error/response falls back to stderr before status
+        self.write("agent.stdout", json.dumps({"conversation_id": "conv-11b", "status": "ERROR", "error": "",
+                                               "response": ""}))
+        self.write("agent.stderr", "quota exceeded on backend")
+        result = agy.parse(RunResult(1, False, False, 1.0), self.paths, None)
+        self.assertEqual(result.error_kind, "rate_limit")
+        self.assertIn("quota exceeded", result.error)
+        self.write("agent.stderr", "")
+
         # Missing structured output
         self.write("agent.stdout", json.dumps({"conversation_id": "conv-12", "status": "SUCCESS", "response": "hi"}))
         result = agy.parse(RunResult(0, False, False, 1.0), self.paths, None)
@@ -545,6 +561,12 @@ class ParseTests(unittest.TestCase):
             ok, msg = agy.doctor()
             self.assertFalse(ok)
             self.assertIn("lacks", msg)
+        # --print must NOT satisfy the short -p flag check
+        no_short_p = "--mode --sandbox --add-dir --settings --output-format --json-schema --resume --model --effort --print"
+        with mock.patch("subprocess.run", side_effect=runner(listed, help_=no_short_p)):
+            ok, msg = agy.doctor()
+            self.assertFalse(ok)
+            self.assertIn("lacks -p", msg)
         with self.assertRaises(limits.Unavailable):
             agy.read_limits()
 
