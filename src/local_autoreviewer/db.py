@@ -100,6 +100,10 @@ MIGRATIONS = [
     """
     ALTER TABLE jobs ADD COLUMN new_code INTEGER NOT NULL DEFAULT 0;
     """,
+    # 8: smart reviewer choice: fallback agent to run if the chosen reviewer is skipped for plan usage limits.
+    """
+    ALTER TABLE jobs ADD COLUMN fallback_agent TEXT;
+    """,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -269,13 +273,13 @@ def active_jobs(conn, repo, number, agent=None):
 
 
 def insert_job(conn, *, repo, number, head_sha, base_ref, agent, model, source, not_before, now,
-               post=True, rerun=0):
+               post=True, rerun=0, fallback_agent=None):
     """Insert a queued job; return its id, or None if this exact job already exists."""
     cursor = conn.execute(
         """INSERT OR IGNORE INTO jobs (repo, number, head_sha, base_ref, agent, model, source, rerun,
-               status, not_before, post, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
-        (repo, number, head_sha, base_ref, agent, model, source, rerun, not_before, int(post), now))
+               status, not_before, post, created_at, fallback_agent)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)""",
+        (repo, number, head_sha, base_ref, agent, model, source, rerun, not_before, int(post), now, fallback_agent))
     return cursor.lastrowid if cursor.rowcount else None
 
 

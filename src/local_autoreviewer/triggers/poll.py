@@ -109,7 +109,7 @@ def poll_repo(conn, svc, repo_cfg, now, prs, gone):
         if action and review_existing:
             produced.append(PrEvent(repo=repo, number=number, action=action, head_sha=pr["headRefOid"],
                                     base_ref=pr["baseRefName"], is_draft=pr["isDraft"], author=pr_author(pr),
-                                    source="poll", head_changed_at=head_changed_at))
+                                    source="poll", head_changed_at=head_changed_at, pr_body=pr.get("body") or ""))
     for number, row in known.items():
         if row["state"] != "open" or number in open_numbers:
             continue

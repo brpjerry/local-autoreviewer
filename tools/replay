@@ -121,10 +121,13 @@ def main():
     repo_cfg = cfg.repo(repo)
     if repo_cfg is None:
         sys.exit(f"tools/replay: {repo} is not in the config")
-    agents = list(dict.fromkeys(args.agent or repo_cfg.agents))  # a repeat would hit the jobs' UNIQUE key
-    unknown = [agent for agent in agents if agent not in cfg.agents]
-    if unknown:
-        sys.exit(f"tools/replay: unknown agent(s) {', '.join(unknown)}; configured: {', '.join(cfg.agents)}")
+    if args.agent:
+        agents = list(dict.fromkeys(args.agent))
+        unknown = [agent for agent in agents if agent not in cfg.agents]
+        if unknown:
+            sys.exit(f"tools/replay: unknown agent(s) {', '.join(unknown)}; configured: {', '.join(cfg.agents)}")
+    else:
+        agents = list(dict.fromkeys(repo_cfg.agents))  # smart_reviewer picks one once pr is loaded below
     mirror = Git("https://github.com", {}).mirror_path(live_state, repo)
     head = git("-C", str(mirror), "rev-parse", "--verify", f"{args.head}^{{commit}}")
     base = args.base_sha or f"refs/autoreview/pr/{number}/base"
@@ -135,6 +138,10 @@ def main():
     pr, source = described(pr, None if args.live_description else saved_pr(live_state, repo_cfg.name, number, head),
                            head, live=args.live_description)
     print(f"title and description: {source}", file=sys.stderr)
+    if not args.agent and repo_cfg.smart_reviewer is not None:
+        chosen, _fallback, why = repo_cfg.smart_reviewer.choose(pr.get("body") or "")
+        print(f"smart reviewer: {why}", file=sys.stderr)
+        agents = [chosen]
 
     scratch = Path(tempfile.mkdtemp(prefix="local-autoreviewer-replay-"))
     print(f"scratch directory (remove it when done): {scratch}", file=sys.stderr, flush=True)

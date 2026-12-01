@@ -12,9 +12,9 @@ from . import forges
 
 # A PR's own agent configuration must never load: hooks, settings, MCP servers or
 # instructions. Matched case-insensitively against every path component.
-AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", "agents.override.md", ".mcp.json", "opencode.json",
-               "opencode.jsonc"}
-AGENT_DIRS = {".claude", ".codex", ".agents", ".opencode"}
+AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md", ".mcp.json",
+               "opencode.json", "opencode.jsonc"}
+AGENT_DIRS = {".claude", ".codex", ".agents", ".agent", "_agents", "_agent", ".opencode"}
 PROJECT_DOCS = ("CLAUDE.md", "AGENTS.md")
 
 HARDENING = [

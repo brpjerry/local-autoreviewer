@@ -200,18 +200,21 @@ def agent_command(tmp, name, mode):
     return str(script), log
 
 
-def make_config(tmp, *, claude="ok", codex="ok", opencode="ok", repo_extra=None, service=None,
-                agents=("claude", "codex"), further=None, repo=REPO, more_repos=()):
+def make_config(tmp, *, claude="ok", codex="ok", opencode="ok", agy="ok", repo_extra=None, service=None,
+                agents=("claude", "codex"), smart_reviewer=None, further=None, repo=REPO, more_repos=()):
     """further: more reviewers, {"codex-sol": {"model": ...}}, each running its type's fake agent."""
     claude_cmd, _ = agent_command(tmp, "claude", claude)
     codex_cmd, _ = agent_command(tmp, "codex", codex)
     opencode_cmd, _ = agent_command(tmp, "opencode", opencode)
-    commands = {"claude": claude_cmd, "codex": codex_cmd, "opencode": opencode_cmd}
+    agy_cmd, _ = agent_command(tmp, "agy", agy)
+    commands = {"claude": claude_cmd, "codex": codex_cmd, "opencode": opencode_cmd, "agy": agy_cmd}
+    defaults = {"smart_reviewer": smart_reviewer} if smart_reviewer is not None else {"agents": list(agents)}
     data = {
         "service": {"settle": "0s", "review_timeout": "30s", **(service or {})},
-        "defaults": {"agents": list(agents)},
+        "defaults": defaults,
         "agents": {"claude": {"command": claude_cmd, "model": "opus"}, "codex": {"command": codex_cmd},
                    "opencode": {"command": opencode_cmd, "model": "opencode/test-free"},
+                   "agy": {"command": agy_cmd, "model": "gemini-4-neon-high"},
                    **{name: {"command": commands[config_mod.agent_type(name)], **table}
                       for name, table in (further or {}).items()}},
         "repo": [{"name": repo, **(repo_extra or {})}] + [{"name": name} for name in more_repos],

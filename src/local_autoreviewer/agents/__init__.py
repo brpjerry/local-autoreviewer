@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Agent adapters: argv/env construction and result parsing for each CLI."""
 
+from .agy import AgyAgent
 from .claude import ClaudeAgent
 from .codex import CodexAgent
 from .opencode import OpenCodeAgent
 
-ADAPTERS = {"claude": ClaudeAgent, "codex": CodexAgent, "opencode": OpenCodeAgent}
+ADAPTERS = {"claude": ClaudeAgent, "codex": CodexAgent, "opencode": OpenCodeAgent, "agy": AgyAgent}
 
 
 def make_agent(cfg, state_dir):

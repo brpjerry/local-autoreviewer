@@ -31,6 +31,11 @@ def opencode_agent(**table):
     return make_agent(cfg.agents["opencode"], STATE)
 
 
+def agy_agent(**table):
+    cfg = config.parse({"agents": {"agy": {"model": "gemini-4-neon-high", "effort": "high", **table}}})
+    return make_agent(cfg.agents["agy"], STATE)
+
+
 def opencode_config(env):
     import json
     return json.loads(env["OPENCODE_CONFIG_CONTENT"])
@@ -159,6 +164,47 @@ class ArgvTests(unittest.TestCase):
         self.assertNotIn("GH_TOKEN", claude_env)  # Claude's stays the operator's own session, as before
         self.assertEqual(claude_env["GITHUB_TOKEN"], "y")
         self.assertEqual(opencode_agent().login_argv(), ["opencode", "auth", "login", "--standalone", "opencode-go"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_agy_locked_flags_and_settings(self):
+        import json
+        agy = agy_agent()
+        inv = agy.invocation(unit="u", paths=PATHS, prompt="-p look here", session_id=None)
+        argv = inv.argv
+        self.assertEqual(argv[0], "agy")
+        self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+        self.assertIn("--sandbox", argv)
+        self.assertEqual(argv[argv.index("--add-dir") + 1], PATHS.context)
+        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+        self.assertIn("--json-schema", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-high")
+        self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        self.assertEqual(argv[-1], "-p=-p look here")  # attached to -p= so leading '-' can't confuse flags
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertEqual(inv.cwd, PATHS.worktree)
+        self.assertEqual(inv.stdin, b"")
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(settings["agentMode"], "plan")
+        self.assertIs(settings["enableTerminalSandbox"], True)
+        self.assertEqual(settings["toolPermission"], "request-review")
+        self.assertEqual(settings["permissions"]["allow"], [])
+        self.assertTrue({"command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"}
+                        <= set(settings["permissions"]["deny"]))
+
+    # Bugs caught: 0, False positives: 0
+    def test_agy_further_reviewer_and_resume_env(self):
+        cfg = config.parse({"agents": {"agy-neon": {"model": "gemini-4-neon-xhigh"}}})
+        neon = make_agent(cfg.agents["agy-neon"], STATE)
+        base = agy_agent()
+        self.assertIs(type(neon), type(base))
+        self.assertEqual(neon._locked_flags(PATHS), base._locked_flags(PATHS))
+        with mock.patch.dict(os.environ, SECRET_ENV, clear=True):
+            env = neon.invocation(unit="u", paths=PATHS, prompt="p", session_id=None).env
+            for key in ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "OTHER_AGENT_TOKEN", "ANTHROPIC_API_KEY"):
+                self.assertNotIn(key, env)
+            resume_argv, resume_env = neon.resume_interactive(paths=PATHS, session_id="conv-1")
+        self.assertEqual(resume_argv, ["agy", "--resume", "conv-1"])
+        self.assertNotIn("GH_TOKEN", resume_env)
 
     def test_codex_inline_mode_disables_shell(self):
         _, codex = agents(mode="inline")
@@ -428,6 +474,79 @@ class ParseTests(unittest.TestCase):
             ok, message = opencode.doctor()
             self.assertFalse(ok)
             self.assertIn("lacks --standalone, --agent, --session", message)
+
+    # Bugs caught: 0, False positives: 0
+    def test_agy_parse_ask_doctor_and_limits(self):
+        import json
+        from local_autoreviewer import limits
+        agy = agy_agent()
+        review = {"summary": "ok", "trivial": False, "findings": [], "test_gaps": [], "questions": [], "nits": []}
+        self.write("agent.stdout", json.dumps({
+            "conversation_id": "conv-9", "status": "SUCCESS", "response": json.dumps(review),
+            "structured_output": review, "num_turns": 2, "duration_seconds": 3.5,
+            "usage": {"input_tokens": 100, "output_tokens": 20},
+        }))
+        result = agy.parse(RunResult(0, False, False, 3.5), self.paths, None)
+        self.assertIsNone(result.error_kind)
+        self.assertEqual(result.session_id, "conv-9")
+        self.assertEqual(result.review, review)
+        self.assertEqual(result.usage["usage"]["input_tokens"], 100)
+
+        # Fallback to parsing response when structured_output is omitted
+        self.write("agent.stdout", json.dumps({
+            "conversation_id": "conv-10", "status": "SUCCESS", "response": json.dumps(review),
+        }))
+        result = agy.parse(RunResult(0, False, False, 1.0), self.paths, None)
+        self.assertEqual((result.error_kind, result.review), (None, review))
+
+        # Rate-limit error classification
+        self.write("agent.stdout", json.dumps({
+            "conversation_id": "conv-11", "status": "ERROR", "error": "Usage limit reached",
+        }))
+        result = agy.parse(RunResult(1, False, False, 1.0), self.paths, None)
+        self.assertEqual(result.error_kind, "rate_limit")
+        self.assertIn("Usage limit reached", result.error)
+
+        # Missing structured output
+        self.write("agent.stdout", json.dumps({"conversation_id": "conv-12", "status": "SUCCESS", "response": "hi"}))
+        result = agy.parse(RunResult(0, False, False, 1.0), self.paths, None)
+        self.assertEqual(result.error_kind, "error")
+        self.assertIn("no structured output", result.error)
+
+        # ask() passes locked flags and --resume
+        proc = mock.Mock(returncode=0, stdout="Because b can be 0.\n", stderr="")
+        with mock.patch("subprocess.run", return_value=proc) as run:
+            self.assertEqual(agy.ask(paths=PATHS, session_id="conv-9", question="why?"), (0, "Because b can be 0.\n"))
+        ask_argv = run.call_args.args[0]
+        self.assertEqual(ask_argv[:3], ["agy", "--resume", "conv-9"])
+        self.assertEqual(ask_argv[ask_argv.index("--mode") + 1], "plan")
+        self.assertEqual(ask_argv[-1], "-p=why?")
+
+        # doctor() checks flags and model availability
+        help_text = "--mode --sandbox --add-dir --settings --output-format --json-schema --resume --model --effort -p"
+        listed = "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+
+        def runner(models, help_=help_text, rc=0):
+            def run_cmd(argv, **kwargs):
+                if "--version" in argv:
+                    return mock.Mock(returncode=0, stdout="1.5.20\n", stderr="")
+                if "--help" in argv:
+                    return mock.Mock(returncode=0, stdout=help_, stderr="")
+                return mock.Mock(returncode=rc, stdout=models, stderr="auth error" if rc else "")
+            return run_cmd
+
+        with mock.patch("subprocess.run", side_effect=runner(listed)):
+            self.assertEqual(agy.doctor(), (True, "agy 1.5.20: gemini-4-neon-high available"))
+        with mock.patch("subprocess.run", side_effect=runner("gemini-4-carbon-high\tCarbon\n")):
+            ok, msg = agy.doctor()
+            self.assertFalse(ok)
+            self.assertIn("isn't available to agy", msg)
+        with mock.patch("subprocess.run", side_effect=runner(listed, help_="--mode --sandbox")):
+            ok, msg = agy.doctor()
+            self.assertFalse(ok)
+            self.assertIn("lacks", msg)
+        with self.assertRaises(limits.Unavailable):
+            agy.read_limits()
 
     def test_classify(self):
         self.assertEqual(classify_error("You've hit your usage limit"), "rate_limit")

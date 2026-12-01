@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Antigravity CLI (`agy`) adapter: headless print mode, plan mode, terminal sandbox, read-only permissions."""
+
+import json
+import subprocess
+from pathlib import Path
+
+from .. import review
+from ..limits import Unavailable
+from ..runner import Invocation
+from .base import AgentResult, agent_env, classify_error, missing_flags, operator_env, tail
+
+REQUIRED_FLAGS = ("--mode", "--sandbox", "--add-dir", "--settings", "--output-format", "--json-schema",
+                  "--resume", "--model", "--effort", "-p")
+
+
+def locked_settings():
+    """Session-only settings passed via --settings (never saved): plan mode, terminal sandbox, request-review
+    permission base, and explicit deny rules blocking commands, file writes, web access and MCP tools."""
+    return {
+        "agentMode": "plan",
+        "enableTerminalSandbox": True,
+        "toolPermission": "request-review",
+        "permissions": {
+            "allow": [],
+            "ask": [],
+            "deny": [
+                "command(*)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "mcp(*)",
+            ],
+        },
+    }
+
+
+def _parse_models(output):
+    """Model IDs from `agy models` (one `<id>\\t<display name>` per line)."""
+    models = set()
+    for line in output.splitlines():
+        line = line.rsplit("\r", 1)[-1].strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if parts:
+            models.add(parts[0])
+    return models
+
+
+class AgyAgent:
+    name = "agy"
+
+    def __init__(self, cfg, state_dir):
+        self.cfg = cfg
+        self.state_dir = state_dir
+
+    def _locked_flags(self, paths):
+        return [
+            "--mode", "plan",
+            "--sandbox",
+            "--add-dir", paths.context,
+            "--settings", json.dumps(locked_settings(), separators=(",", ":")),
+        ]
+
+    def _model_flags(self):
+        flags = []
+        if self.cfg.model:
+            flags += ["--model", self.cfg.model]
+        if self.cfg.effort:
+            flags += ["--effort", self.cfg.effort]
+        return flags
+
+    def new_session_id(self):
+        return None  # assigned by agy as conversation_id; read from the JSON envelope
+
+    def agent_note(self):
+        return ("You have read-only file tools for the checkout and the context directory. "
+                "Shell commands, file edits, web access and MCP tools are denied; use file tools only to read code.")
+
+    def invocation(self, *, unit, paths, prompt, session_id, schema=None):
+        argv = [
+            self.cfg.command,
+            *self._locked_flags(paths),
+            "--output-format", "json",
+            "--json-schema", str(schema or review.schema_path()),
+            *self._model_flags(),
+            f"-p={prompt}",
+        ]
+        return Invocation(
+            argv=argv, cwd=paths.worktree, env=agent_env(), stdin=b"",
+            stdout_path=f"{paths.out}/agent.stdout", stderr_path=f"{paths.out}/agent.stderr",
+            unit=unit, memory_max=self.cfg.memory_max, tasks_max=self.cfg.tasks_max,
+        )
+
+    def parse(self, run, paths, session_id):
+        stdout = f"{paths.out}/agent.stdout"
+        try:
+            raw = Path(stdout).read_text(errors="replace").strip()
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = json.loads(raw.splitlines()[-1])
+        except (OSError, ValueError, IndexError):
+            message = tail(f"{paths.out}/agent.stderr") or tail(stdout) or f"exit {run.returncode}"
+            return AgentResult(session_id=session_id, error_kind=classify_error(message), error=message[:2000])
+        if not isinstance(data, dict):
+            message = tail(f"{paths.out}/agent.stderr") or "agy output is not a JSON object"
+            return AgentResult(session_id=session_id, error_kind=classify_error(message), error=message[:2000])
+        result = AgentResult(
+            session_id=data.get("conversation_id") or session_id,
+            usage={
+                "usage": data.get("usage"),
+                "num_turns": data.get("num_turns"),
+                "duration_seconds": data.get("duration_seconds"),
+            },
+        )
+        if run.returncode != 0 or data.get("status") != "SUCCESS":
+            message = str(data.get("error") or data.get("response") or data.get("status")
+                          or tail(f"{paths.out}/agent.stderr") or f"exit {run.returncode}")
+            result.error_kind = classify_error(message)
+            result.error = message[:2000]
+            return result
+        structured = data.get("structured_output")
+        if structured is None:
+            try:
+                structured = json.loads(data.get("response") or "")
+            except ValueError:
+                structured = None
+        if not isinstance(structured, dict):
+            result.error_kind, result.error = "error", "no structured output in Antigravity result"
+            return result
+        result.review = structured
+        return result
+
+    def resume_interactive(self, *, paths, session_id):
+        # A normal interactive session with the operator's own config and tools.
+        return [self.cfg.command, "--resume", session_id], operator_env()
+
+    def ask(self, *, paths, session_id, question, timeout=900):
+        argv = [
+            self.cfg.command, "--resume", session_id,
+            *self._locked_flags(paths),
+            "--output-format", "text",
+            *self._model_flags(),
+            f"-p={question}",
+        ]
+        proc = subprocess.run(argv, cwd=paths.worktree, env=agent_env(), capture_output=True, text=True,
+                              timeout=timeout)
+        return proc.returncode, proc.stdout or proc.stderr
+
+    def limits_key(self):
+        return "agy"
+
+    def read_limits(self):
+        raise Unavailable("agy does not report plan usage limits")
+
+    def doctor(self):
+        env = agent_env()
+        try:
+            proc = subprocess.run([self.cfg.command, "--version"], capture_output=True, text=True, timeout=60, env=env)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"agy not runnable: {exc}"
+        version = (proc.stdout or proc.stderr).strip().splitlines()[0] if (proc.stdout or proc.stderr).strip() else "?"
+        missing = missing_flags([self.cfg.command, "--help"], REQUIRED_FLAGS, env)
+        if missing:
+            return False, f"agy is too old: its --help lacks {', '.join(missing)} (tested with 1.5.20)"
+        try:
+            proc = subprocess.run([self.cfg.command, "models"], capture_output=True, text=True, timeout=120, env=env)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"agy models failed: {exc}"
+        models = _parse_models(proc.stdout)
+        if proc.returncode != 0 or not models:
+            detail = (proc.stderr or proc.stdout).strip()[:200]
+            return False, f"agy models failed (run `agy` interactively to log in): {detail}"
+        if not self.cfg.model:
+            return True, f"agy {version}: no model set, so agy picks one"
+        if self.cfg.model not in models:
+            return False, f"agy {version}: model {self.cfg.model} isn't available to agy (check `agy models`)"
+        return True, f"agy {version}: {self.cfg.model} available"
