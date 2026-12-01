@@ -27,6 +27,7 @@ class PrEvent:
     head_changed_at: int = None
     force: bool = False           # manual only: review again even if this head was reviewed
     agents: tuple = None          # manual only: subset of the repo's agents
+    pr_body: str = ""             # PR description (for smart reviewer choice)
 
 
 def author_allowed(repo_cfg, author, token_owner):
@@ -68,15 +69,27 @@ def requeue_for_service(conn, cfg, job, *, now, token_owner):
     repo_cfg = cfg.repo(job["repo"])
     row = conn.execute("SELECT * FROM prs WHERE repo=? AND number=? AND state='open'",
                        (job["repo"], job["number"])).fetchone()
-    if (repo_cfg is None or job["agent"] not in repo_cfg.agents or row is None or row["is_draft"]
+    if (repo_cfg is None or row is None or row["is_draft"]
             or (row["head_sha"], row["base_ref"]) != (job["head_sha"], job["base_ref"])
             or not author_allowed(repo_cfg, row["author"], token_owner)):
         return None
-    covered = conn.execute(
-        "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=? AND agent=? AND id!=?"
-        f" AND NOT {db.TRIAL_SQL} AND status NOT IN ('cancelled', 'superseded')",
-        (job["repo"], job["number"], job["head_sha"], job["base_ref"], job["agent"], job["id"],
-         db.FOREGROUND)).fetchone()
+    if repo_cfg.smart_reviewer is not None:
+        # Any non-trial foreground review (even an explicit --agent override) could have suppressed the poll's
+        # smart choice; hand back the poller's own smart-selected agent and fallback unless another job covers it.
+        covered = conn.execute(
+            "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=? AND id!=?"
+            f" AND NOT {db.TRIAL_SQL} AND handed_to_fallback=0 AND status NOT IN ('cancelled', 'superseded')",
+            (job["repo"], job["number"], job["head_sha"], job["base_ref"], job["id"], db.FOREGROUND)).fetchone()
+        agent, fallback, _why = repo_cfg.smart_reviewer.choose(row["body"] or "")
+    else:
+        if job["agent"] not in repo_cfg.agents:
+            return None
+        covered = conn.execute(
+            "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=? AND agent=? AND id!=?"
+            f" AND NOT {db.TRIAL_SQL} AND status NOT IN ('cancelled', 'superseded')",
+            (job["repo"], job["number"], job["head_sha"], job["base_ref"], job["agent"], job["id"],
+             db.FOREGROUND)).fetchone()
+        agent, fallback = job["agent"], None
     if covered:
         return None
     skipped_by_poll = conn.execute(
@@ -87,12 +100,13 @@ def requeue_for_service(conn, cfg, job, *, now, token_owner):
         return None  # the poll that sees this head next will review it, or it was only baselined
     job_id = db.insert_job(
         conn, repo=job["repo"], number=job["number"], head_sha=job["head_sha"], base_ref=job["base_ref"],
-        agent=job["agent"], model=cfg.agents[job["agent"]].model, source="poll",
+        agent=agent, model=cfg.agents[agent].model, source="poll",
         not_before=max(now, row["head_changed_at"] + cfg.service.settle), now=now, post=repo_cfg.post,
-        rerun=db.next_rerun(conn, job["repo"], job["number"], job["head_sha"], job["base_ref"], job["agent"]))
+        rerun=db.next_rerun(conn, job["repo"], job["number"], job["head_sha"], job["base_ref"], agent),
+        fallback_agent=fallback)
     if job_id:
         log.info("queued job %s: %s#%s @%s %s (in place of cancelled job %s)", job_id, job["repo"], job["number"],
-                 job["head_sha"][:12], job["agent"], job["id"])
+                 job["head_sha"][:12], agent, job["id"])
     return job_id
 
 
@@ -122,39 +136,66 @@ def ingest(conn, cfg, event, *, now, token_owner):
         log.info("ignoring %s#%s by %s: author not in allowlist", repo, event.number, event.author)
         return []
 
-    agents = event.agents or repo_cfg.agents
+    smart = event.agents is None and repo_cfg.smart_reviewer is not None
+    if smart:
+        chosen, fallback, why = repo_cfg.smart_reviewer.choose(event.pr_body)
+        log.info("%s#%s: smart reviewer (%s)", repo, event.number, why)
+        agents = (chosen,)
+    else:
+        agents = event.agents or repo_cfg.agents
+        fallback = None
     changed_at = event.head_changed_at if event.head_changed_at is not None else now
     not_before = now if event.source == "manual" else changed_at + cfg.service.settle
+
     def same_target(job):
         return job["head_sha"] == event.head_sha and job["base_ref"] == event.base_ref
 
     created = []
-    for agent in agents:
+    if smart:
+        # In smart mode, the chosen reviewer can change between pushes (e.g. PR body edited),
+        # so supersede active jobs for older heads/bases regardless of which agent was queued before.
         superseded = stop_jobs(conn, repo, event.number, "superseded",
-                               f"superseded by {event.head_sha[:12]}", agent=agent, keep=same_target)
+                               f"superseded by {event.head_sha[:12]}", keep=same_target)
         if superseded:
-            log.info("%s#%s %s: superseded jobs %s", repo, event.number, agent, superseded)
+            log.info("%s#%s: superseded jobs %s", repo, event.number, superseded)
+    for agent in agents:
+        if not smart:
+            superseded = stop_jobs(conn, repo, event.number, "superseded",
+                                   f"superseded by {event.head_sha[:12]}", agent=agent, keep=same_target)
+            if superseded:
+                log.info("%s#%s %s: superseded jobs %s", repo, event.number, agent, superseded)
         rerun = 0
         if event.force:
             if any(same_target(job) and not db.is_trial(job)
-                   for job in db.active_jobs(conn, repo, event.number, agent)):
+                   for job in db.active_jobs(conn, repo, event.number, None if smart else agent)):
                 continue  # already in flight for this exact head
             rerun = db.next_rerun(conn, repo, event.number, event.head_sha, event.base_ref, agent)
         else:
             # Dedupe on the head, but a head whose review was cancelled or superseded
             # (closed then reopened, or force-pushed back) gets reviewed again.
             # A no-post `review` trial doesn't count; a foreground `review --post` does.
-            latest = conn.execute(
-                "SELECT status, rerun FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=? AND agent=?"
-                f" AND NOT {db.TRIAL_SQL} ORDER BY rerun DESC LIMIT 1",
-                (repo, event.number, event.head_sha, event.base_ref, agent, db.FOREGROUND)).fetchone()
-            if latest is not None and latest["status"] not in ("cancelled", "superseded"):
-                continue  # already reviewed, or in flight
+            # In smart mode, any non-cancelled/non-superseded job covering this head counts (so a newer
+            # cancelled job cannot hide an older active/posted review or fallback).
+            if smart:
+                covered = conn.execute(
+                    "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=?"
+                    f" AND NOT {db.TRIAL_SQL} AND handed_to_fallback=0 AND status NOT IN ('cancelled', 'superseded')"
+                    " LIMIT 1",
+                    (repo, event.number, event.head_sha, event.base_ref, db.FOREGROUND)).fetchone()
+                if covered is not None:
+                    continue
+            else:
+                latest = conn.execute(
+                    "SELECT status, rerun FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=? AND agent=?"
+                    f" AND NOT {db.TRIAL_SQL} ORDER BY rerun DESC LIMIT 1",
+                    (repo, event.number, event.head_sha, event.base_ref, agent, db.FOREGROUND)).fetchone()
+                if latest is not None and latest["status"] not in ("cancelled", "superseded"):
+                    continue  # already reviewed, or in flight
             rerun = db.next_rerun(conn, repo, event.number, event.head_sha, event.base_ref, agent)
         job_id = db.insert_job(
             conn, repo=repo, number=event.number, head_sha=event.head_sha, base_ref=event.base_ref,
             agent=agent, model=cfg.agents[agent].model, source=event.source, not_before=not_before,
-            now=now, post=repo_cfg.post, rerun=rerun)
+            now=now, post=repo_cfg.post, rerun=rerun, fallback_agent=fallback)
         if job_id:
             created.append(job_id)
             log.info("queued job %s: %s#%s @%s %s (%s)", job_id, repo, event.number,

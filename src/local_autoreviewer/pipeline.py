@@ -94,9 +94,9 @@ def repo_lock(mirror):
 class Outcome(Exception):
     """Raised inside the pipeline to end the job with a given status."""
 
-    def __init__(self, status, reason, **fields):
+    def __init__(self, status, reason, *, limit_skipped=False, **fields):
         super().__init__(reason)
-        self.status, self.reason, self.fields = status, reason, fields
+        self.status, self.reason, self.limit_skipped, self.fields = status, reason, limit_skipped, fields
 
 
 def _finish(conn, svc, job_id, status, reason, **fields):
@@ -155,6 +155,78 @@ def _note_too_large(svc, job, reason):
         svc.github.post_review(repo, number, job["head_sha"], body)
 
 
+_FOREGROUND_FALLBACK = threading.local()
+
+
+def _finish_outcome(conn, svc, job, outcome):
+    """Finish a job for an Outcome, atomically queuing its smart-reviewer fallback on a plan-limit skip."""
+    fallback = job["fallback_agent"] if outcome.limit_skipped else None
+    foreground = job["source"] == db.FOREGROUND
+    want_fg_fallback = foreground and getattr(_FOREGROUND_FALLBACK, "enabled", False)
+    if fallback and fallback != job["agent"] and (not foreground or want_fg_fallback):
+        if fallback not in svc.config.agents:
+            log.warning("job %s: fallback agent %s is no longer configured; not falling back", job["id"], fallback)
+        else:
+            reason = outcome.reason
+            final = outcome.status not in db.ACTIVE
+            fb_id = lock_handle = None
+            handed = False
+            try:
+                with db.transaction(conn):
+                    if foreground:
+                        fb_id = db.insert_job(
+                            conn, repo=job["repo"], number=job["number"], head_sha=job["head_sha"],
+                            base_ref=job["base_ref"], agent=fallback, model=svc.config.agents[fallback].model,
+                            source=db.FOREGROUND, not_before=svc.now(), now=svc.now(), post=bool(job["post"]),
+                            rerun=db.next_rerun(conn, job["repo"], job["number"], job["head_sha"], job["base_ref"],
+                                                fallback),
+                            fallback_agent=None)
+                        if fb_id:
+                            handed = True
+                            db.update_job(conn, fb_id, status="running", started_at=svc.now())
+                            lock_handle = hold_foreground_lock(svc.state, fb_id)
+                            reason = f"{reason}; falling back to {fallback} (job {fb_id})"
+                    else:
+                        active_marks = ",".join("?" * len(db.ACTIVE))
+                        existing = conn.execute(
+                            "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=? AND agent=?"
+                            f" AND NOT {db.TRIAL_SQL} AND status NOT IN ('cancelled', 'superseded')"
+                            f" AND (id > ? OR status IN ({active_marks}))",
+                            (job["repo"], job["number"], job["head_sha"], job["base_ref"], fallback, db.FOREGROUND,
+                             job["id"], *db.ACTIVE)).fetchone()
+                        if existing is None:
+                            fb_id = db.insert_job(
+                                conn, repo=job["repo"], number=job["number"], head_sha=job["head_sha"],
+                                base_ref=job["base_ref"], agent=fallback, model=svc.config.agents[fallback].model,
+                                source=job["source"], not_before=svc.now(), now=svc.now(), post=bool(job["post"]),
+                                rerun=db.next_rerun(conn, job["repo"], job["number"], job["head_sha"],
+                                                    job["base_ref"], fallback),
+                                fallback_agent=None)
+                            if fb_id:
+                                handed = True
+                                reason = f"{reason}; falling back to {fallback} (job {fb_id})"
+                        else:
+                            handed = True
+                    db.update_job(conn, job["id"], status=outcome.status, handed_to_fallback=int(handed),
+                                  reason=reason[:1000] if reason else reason,
+                                  **({"finished_at": svc.now()} if final else {}), **outcome.fields)
+                    _settle_round(conn, svc, job["id"], outcome.status, reason, outcome.fields)
+            except BaseException:
+                if lock_handle is not None:
+                    release_foreground_lock(svc.state, fb_id, lock_handle)
+                raise
+            if foreground and fb_id:
+                _FOREGROUND_FALLBACK.created = (fb_id, fallback, lock_handle)
+            log.info("job %s -> %s: %s", job["id"], outcome.status, reason)
+            if fb_id:
+                log.info("queued fallback job %s: %s#%s @%s %s (from skipped job %s)", fb_id, job["repo"],
+                         job["number"], job["head_sha"][:12], fallback, job["id"])
+            if final and outcome.status != "posted":
+                _unblock_resolution(conn, svc, job["id"])
+            return outcome.status
+    return _finish(conn, svc, job["id"], outcome.status, outcome.reason, **outcome.fields)
+
+
 def run_job(svc, job_id, cancel):
     """Run one claimed job (status already 'running'). Returns the resulting status."""
     conn = svc.connect()
@@ -163,7 +235,7 @@ def run_job(svc, job_id, cancel):
         try:
             return _run(conn, svc, job, cancel)
         except Outcome as outcome:
-            return _finish(conn, svc, job_id, outcome.status, outcome.reason, **outcome.fields)
+            return _finish_outcome(conn, svc, job, outcome)
         except ShaMismatch as exc:
             if job["attempts"] + 1 >= SHA_LAG_MAX_ATTEMPTS:
                 return _finish(conn, svc, job_id, "failed", str(exc))
@@ -316,7 +388,7 @@ def _finish_post(svc, job_id, sleep, notify):
         conn.close()
 
 
-def run_foreground(svc, job_id, *, sleep=time.sleep, notify=lambda message: None):
+def run_foreground(svc, job_id, *, sleep=time.sleep, notify=lambda message: None, on_fallback=None):
     """Run a foreground job (status 'running', lock held) to a final state: wait out short retries
     in place, and cancel the job rather than wait out a long deferral such as a usage limit."""
     while True:
@@ -325,11 +397,18 @@ def run_foreground(svc, job_id, *, sleep=time.sleep, notify=lambda message: None
         watcher = threading.Thread(target=_watch_cancel, args=(svc, job_id, token, done), daemon=True,
                                    name=f"cancel-watch-{job_id}")
         watcher.start()
+        _FOREGROUND_FALLBACK.enabled = on_fallback is not None
+        _FOREGROUND_FALLBACK.created = None
         try:
             status = run_job(svc, job_id, token)
         finally:
             done.set()
             watcher.join()
+            created = _FOREGROUND_FALLBACK.created
+            _FOREGROUND_FALLBACK.enabled = False
+            _FOREGROUND_FALLBACK.created = None
+            if created is not None and on_fallback is not None:
+                on_fallback(*created)
         if status == "posting":
             return _finish_post(svc, job_id, sleep, notify)
         if status != "queued":
@@ -556,11 +635,11 @@ def _check_limits(svc, job, agent):
     uncounted = {} if job["scope_unit"] else {"started_at": None}
     if limits.hit_recently(agent, model, now):
         raise Outcome("skipped", f"{label} found a usage limit used up in the last {limits.FRESH // 60} minutes; "
-                                 "not reviewed", **uncounted)
+                                 "not reviewed", limit_skipped=True, **uncounted)
     low = limits.low(svc.limits(agent, now), model, reserve, now)
     if low:
         raise Outcome("skipped", f"{label}'s {limits.describe(low, now)}, under the {reserve}% kept for you "
-                                 "(min_limit_left); not reviewed", **uncounted)
+                                 "(min_limit_left); not reviewed", limit_skipped=True, **uncounted)
 
 
 def _run(conn, svc, job, cancel):
@@ -668,7 +747,7 @@ def _run(conn, svc, job, cancel):
         if cfg.service.min_limit_left > 0 and limits.used_up(result.error):
             limits.note_used_up(agent, cfg.agents[job["agent"]].model, svc.now())
             raise Outcome("skipped", f"{review.agent_label(job['agent'])} found a usage limit used up "
-                                     f"({result.error[:300]}); not reviewed")
+                                     f"({result.error[:300]}); not reviewed", limit_skipped=True)
         return _retry(conn, svc, job, f"usage limit: {result.error}", delay=RATE_LIMIT_BACKOFF, count=False)
     if result.error_kind:
         return _retry(conn, svc, job, result.error or "agent failed")

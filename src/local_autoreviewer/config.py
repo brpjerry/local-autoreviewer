@@ -13,10 +13,11 @@ from pathlib import Path
 
 from .suggestions import DEFAULT_TEST_PATHS
 
-AGENTS = ("claude", "codex", "opencode")  # the agent types: each has a fixed adapter in agents/
+AGENTS = ("claude", "codex", "opencode", "agy")  # the agent types: each has a fixed adapter in agents/
 # An agent is one of the types, or a further reviewer of a type named "<type>-<name>" (e.g. "codex-sol"),
 # with its own model and effort. Its type alone picks the adapter, so the locked flags still apply.
 _AGENT_NAME_RE = re.compile(rf"({'|'.join(AGENTS)})(-[a-z0-9]+)*")  # fullmatch
+_FROM_LINE_RE = re.compile(r"^\s*(\*{1,2}|_{1,2}|`{1,2})?from\s*:", re.IGNORECASE)
 TOKEN_OWNER = "@token-owner"
 _REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")  # on GitHub: owner/name
 _FORGEJO_REPO_RE = re.compile(r"^([A-Za-z0-9.-]+(?::\d+)?)/[A-Za-z0-9_.-]+/[A-Za-z0-9._-]+$")  # host/owner/name
@@ -58,6 +59,56 @@ class AgentConfig:
         return agent_type(self.name)
 
 
+def extract_from_tag(body):
+    """Return the sender name from a leading `From: <name>` line in a PR body, or None.
+
+    Only the first non-empty line is inspected; simple Markdown emphasis (e.g. `**From:**`) is tolerated.
+    """
+    for line in (body or "").splitlines():
+        if not line.strip():
+            continue
+        match = _FROM_LINE_RE.match(line)
+        if not match:
+            return None
+        sender = line[match.end():].strip()
+        marker = match.group(1)
+        if marker:
+            if sender.startswith(marker):
+                sender = sender.removeprefix(marker).lstrip()
+            else:
+                sender = sender.removesuffix(marker).rstrip()
+        return sender or None
+    return None
+
+
+@dataclass(frozen=True)
+class ReviewerRule:
+    match: tuple  # non-empty strings matched case-insensitively as substrings of the From: value
+    agent: str
+
+
+@dataclass(frozen=True)
+class SmartReviewerConfig:
+    rules: tuple  # ordered ReviewerRule entries; first match wins
+    fallback: str
+
+    @property
+    def agents(self):
+        return tuple(dict.fromkeys([*(r.agent for r in self.rules), self.fallback]))
+
+    def choose(self, body):
+        """Select (agent, fallback_agent_or_None, reason) from a PR body."""
+        sender = extract_from_tag(body)
+        if sender is not None:
+            lowered = sender.lower()
+            for rule in self.rules:
+                if any(pattern.lower() in lowered for pattern in rule.match):
+                    fallback = self.fallback if rule.agent != self.fallback else None
+                    return rule.agent, fallback, f"From: {sender!r} -> {rule.agent}"
+            return self.fallback, None, f"From: {sender!r} unmatched -> fallback {self.fallback}"
+        return self.fallback, None, f"no leading From: tag -> fallback {self.fallback}"
+
+
 @dataclass(frozen=True)
 class RepoConfig:
     name: str
@@ -70,10 +121,15 @@ class RepoConfig:
     test_paths: tuple
     post: bool
     extra_instructions: str
+    smart_reviewer: SmartReviewerConfig = None
 
     @property
     def owner(self):
         return self.name.split("/")[-2]
+
+    @property
+    def all_agents(self):
+        return self.smart_reviewer.agents if self.smart_reviewer is not None else self.agents
 
 
 @dataclass(frozen=True)
@@ -102,11 +158,12 @@ class Config:
 
 _SERVICE_KEYS = {"paused", "review_timeout", "settle", "max_reviews_per_day", "bootstrap", "retain_jobs", "max_attempts",
                  "combine_wait", "min_limit_left"}
-_REPO_KEYS = {"agents", "authors", "project_docs", "max_changed_files", "max_diff_bytes", "diff_exclude", "test_paths",
-              "post", "extra_instructions"}
+_REPO_KEYS = {"agents", "smart_reviewer", "authors", "project_docs", "max_changed_files", "max_diff_bytes",
+              "diff_exclude", "test_paths", "post", "extra_instructions"}
 _AGENT_KEYS = {"command", "model", "effort", "memory_max", "tasks_max", "mode"}
 _DEFAULTS = {
     "agents": ["claude", "codex"],
+    "smart_reviewer": None,
     "authors": [TOKEN_OWNER],
     "project_docs": True,
     "max_changed_files": 300,
@@ -136,25 +193,87 @@ def _typed(value, kind, key):
 
 
 def _str_list(value, key):
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
         raise ConfigError(f"{key}: expected a list of strings")
     return tuple(value)
 
 
+def _check_agent_name(agent, key, agents_defined):
+    _typed(agent, str, key)
+    if agent not in agents_defined:
+        hint = f" (add an [agents.{agent}] table)" if _AGENT_NAME_RE.fullmatch(agent) else ""
+        raise ConfigError(f"{key}: unknown agent {agent!r}{hint}")
+    return agent
+
+
+def _parse_smart_reviewer(table, where, agents_defined):
+    if isinstance(table, SmartReviewerConfig):
+        return table
+    if not isinstance(table, dict):
+        raise ConfigError(f"{where}: expected a table")
+    _check_keys(table, {"fallback", "rules"}, where)
+    if "fallback" not in table:
+        raise ConfigError(f"{where}: missing fallback")
+    fallback = _check_agent_name(table["fallback"], f"{where}.fallback", agents_defined)
+    if "rules" not in table:
+        raise ConfigError(f"{where}: missing rules")
+    raw_rules = table["rules"]
+    if not isinstance(raw_rules, list) or not raw_rules:
+        raise ConfigError(f"{where}.rules: expected a non-empty list of rule tables")
+    rules = []
+    for index, item in enumerate(raw_rules):
+        item_where = f"{where}.rules[{index}]"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{item_where}: expected a table")
+        _check_keys(item, {"match", "agent"}, item_where)
+        if "match" not in item:
+            raise ConfigError(f"{item_where}: missing match")
+        if "agent" not in item:
+            raise ConfigError(f"{item_where}: missing agent")
+        raw_match = item["match"]
+        if isinstance(raw_match, str):
+            patterns = (raw_match.strip(),)
+        elif isinstance(raw_match, list) and all(isinstance(p, str) for p in raw_match):
+            patterns = tuple(p.strip() for p in raw_match)
+        else:
+            raise ConfigError(f"{item_where}.match: expected a string or list of strings")
+        if not patterns or any(not p for p in patterns):
+            raise ConfigError(f"{item_where}.match: expected non-empty pattern(s)")
+        agent = _check_agent_name(item["agent"], f"{item_where}.agent", agents_defined)
+        rules.append(ReviewerRule(match=patterns, agent=agent))
+    return SmartReviewerConfig(rules=tuple(rules), fallback=fallback)
+
+
 def _repo_settings(table, base, where, agents_defined):
     _check_keys(table, _REPO_KEYS, where)
+    if "agents" in table and "smart_reviewer" in table:
+        raise ConfigError(f"{where}: smart_reviewer is not compatible with setting agents (single-reviewer mode only)")
     merged = dict(base)
     merged.update(table)
-    agents = _str_list(merged["agents"], f"{where}.agents")
-    for agent in agents:
-        if agent not in agents_defined:
-            hint = f" (add an [agents.{agent}] table)" if _AGENT_NAME_RE.fullmatch(agent) else ""
-            raise ConfigError(f"{where}.agents: unknown agent {agent!r}{hint}")
-    if len(set(agents)) != len(agents):
-        raise ConfigError(f"{where}.agents: duplicate agent")
+    if "smart_reviewer" in table:
+        smart_reviewer = _parse_smart_reviewer(table["smart_reviewer"], f"{where}.smart_reviewer", agents_defined)
+        agents = ()
+    elif "agents" in table:
+        smart_reviewer = None
+        agents = _str_list(table["agents"], f"{where}.agents")
+        for agent in agents:
+            _check_agent_name(agent, f"{where}.agents", agents_defined)
+        if len(set(agents)) != len(agents):
+            raise ConfigError(f"{where}.agents: duplicate agent")
+    elif base.get("smart_reviewer") is not None:
+        smart_reviewer = _parse_smart_reviewer(base["smart_reviewer"], f"{where}.smart_reviewer", agents_defined)
+        agents = ()
+    else:
+        smart_reviewer = None
+        agents = _str_list(merged["agents"], f"{where}.agents")
+        for agent in agents:
+            _check_agent_name(agent, f"{where}.agents", agents_defined)
+        if len(set(agents)) != len(agents):
+            raise ConfigError(f"{where}.agents: duplicate agent")
     authors = tuple(a.lower() for a in _str_list(merged["authors"], f"{where}.authors"))
     return {
         "agents": agents,
+        "smart_reviewer": smart_reviewer,
         "authors": authors,
         "project_docs": _typed(merged["project_docs"], bool, f"{where}.project_docs"),
         "max_changed_files": _typed(merged["max_changed_files"], int, f"{where}.max_changed_files"),
@@ -219,8 +338,7 @@ def parse(data, path=None):
               for name in dict.fromkeys([*AGENTS, *agents_table])}
 
     # Validate [defaults] on its own so errors there are reported even with no repos.
-    _repo_settings(data.get("defaults", {}), _DEFAULTS, "defaults", agents)
-    base = {**_DEFAULTS, **data.get("defaults", {})}
+    base = _repo_settings(data.get("defaults", {}), _DEFAULTS, "defaults", agents)
     repos = {}
     repo_tables = data.get("repo", [])
     if not isinstance(repo_tables, list):

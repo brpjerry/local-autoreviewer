@@ -52,7 +52,11 @@ def fetch_repo(conn, svc, repo):
     Returns the open PRs and, for each known-open PR missing from them, its current state. A few
     reviewed PRs the poller has never seen are looked up too: an open one joins the open PRs, a closed
     one the others, so its close is recorded and its feedback collected."""
-    prs = svc.github.list_open_prs(repo)
+    repo_cfg = svc.config.repo(repo)
+    if repo_cfg is not None and repo_cfg.smart_reviewer is not None:
+        prs = svc.github.list_open_prs(repo, include_body=True)
+    else:
+        prs = svc.github.list_open_prs(repo)
     listed = {pr["number"] for pr in prs}
     known_open = [row["number"] for row in conn.execute("SELECT number FROM prs WHERE repo=? AND state='open'",
                                                         (repo,))]
@@ -85,7 +89,8 @@ def poll_repo(conn, svc, repo_cfg, now, prs, gone):
             " head_changed_at, last_seen_at) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)",
             (repo, number, int(pr["isDraft"]), pr["headRefOid"], pr["baseRefName"], pr_author(pr),
              pr.get("title") or "", now, now))
-    known = {row["number"]: row for row in conn.execute("SELECT * FROM prs WHERE repo=?", (repo,))}
+    known = {row["number"]: row for row in conn.execute(
+        "SELECT number, state, is_draft, head_sha, base_ref, head_changed_at FROM prs WHERE repo=?", (repo,))}
     bootstrap_key = f"bootstrapped:{repo.lower()}"
     review_existing = db.kv_get(conn, bootstrap_key) is not None or svc.config.service.bootstrap == "review"
     produced = []
@@ -97,19 +102,19 @@ def poll_repo(conn, svc, repo_cfg, now, prs, gone):
         action = _action(row, pr)
         head_changed_at = now if row is None or row["head_sha"] != pr["headRefOid"] else row["head_changed_at"]
         conn.execute(
-            """INSERT INTO prs (repo, number, state, is_draft, head_sha, base_ref, author, title,
+            """INSERT INTO prs (repo, number, state, is_draft, head_sha, base_ref, author, title, body,
                    head_changed_at, last_seen_at)
-               VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)
+               VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(repo, number) DO UPDATE SET state='open', is_draft=excluded.is_draft,
                    head_sha=excluded.head_sha, base_ref=excluded.base_ref, author=excluded.author,
-                   title=excluded.title, head_changed_at=excluded.head_changed_at,
+                   title=excluded.title, body=excluded.body, head_changed_at=excluded.head_changed_at,
                    last_seen_at=excluded.last_seen_at, merged=NULL""",
             (repo, number, int(pr["isDraft"]), pr["headRefOid"], pr["baseRefName"], pr_author(pr),
-             pr.get("title") or "", head_changed_at, now))
+             pr.get("title") or "", pr.get("body") or "", head_changed_at, now))
         if action and review_existing:
             produced.append(PrEvent(repo=repo, number=number, action=action, head_sha=pr["headRefOid"],
                                     base_ref=pr["baseRefName"], is_draft=pr["isDraft"], author=pr_author(pr),
-                                    source="poll", head_changed_at=head_changed_at))
+                                    source="poll", head_changed_at=head_changed_at, pr_body=pr.get("body") or ""))
     for number, row in known.items():
         if row["state"] != "open" or number in open_numbers:
             continue

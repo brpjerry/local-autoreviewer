@@ -15,6 +15,8 @@ PATTERNS = {
     "github-token": re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}"),
     "github-fine-grained-pat": re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}"),
     "anthropic-key": re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
+    "google-oauth-access": re.compile(r"\bya29\.[A-Za-z0-9._~-]{20,}"),
+    "google-oauth-refresh": re.compile(r"\b1//0[A-Za-z0-9_-]{20,}"),
     "openai-key": re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}"),
     "jwt": re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
     "private-key": re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),

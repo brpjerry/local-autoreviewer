@@ -19,7 +19,7 @@ min_limit_left = 10        # percent of each plan usage limit (5-hour, weekly, .
 # max_attempts = 3
 
 [defaults]                 # every [[repo]] inherits these and may override any of them
-agents = ["claude", "codex"]
+# agents = ["claude", "codex"]  # built-in default (leave commented if using [defaults.smart_reviewer])
 authors = ["@token-owner"] # "@token-owner" = the account the token for the repo's forge belongs to
 project_docs = true        # give the agent the base branch's CLAUDE.md/AGENTS.md as reference
 max_changed_files = 300    # files the diff shows changes to (not excluded or deleted ones)
@@ -46,11 +46,28 @@ mode = "shell"             # "inline": no shell tool; the diff and changed files
 #                                                 # models need `local-autoreviewer opencode-login`
 # effort = ""              # appended as the model's variant (provider/model#high); empty: none
 
-# More reviewers: any number of each type, named claude-<name>, codex-<name> or opencode-<name>, each with
-# the keys above. List them in a repo's (or [defaults]) agents. All reviewers run side by side.
+# [agents.agy]             # Antigravity CLI (`agy`), uses your existing `agy` login
+# model = "gemini-4-neon-high"   # run `agy models` to see available model IDs
+# effort = ""              # optional: low | medium | high | xhigh | max
+
+# More reviewers: any number of each type, named claude-<name>, codex-<name>, opencode-<name> or agy-<name>, each
+# with the keys above. List them in a repo's (or [defaults]) agents. All reviewers run side by side.
 # [agents.codex-sol]
 # model = "gpt-6.1-sol"
 # effort = "xhigh"
+
+# Smart reviewer choice (single-reviewer mode; not compatible with setting `agents` in the same table):
+# Reads the first non-empty line of the PR body for `From: <model/agent>` (case-insensitive, e.g. `**From:** Neon`)
+# and picks the first matching rule's agent, falling back to `fallback` when absent, unmatched, or skipped due to
+# plan usage limits (`min_limit_left`). May be set under [defaults.smart_reviewer] and/or per [[repo]] as
+# [repo.smart_reviewer].
+# [defaults.smart_reviewer]
+# fallback = "codex"
+# rules = [
+#   { match = ["claude", "opus"], agent = "agy" },
+#   { match = ["gemini", "neon"], agent = "claude" },
+#   { match = ["codex", "gpt"], agent = "claude" },
+# ]
 
 [[repo]]
 name = "your-user/your-scratch-repo"

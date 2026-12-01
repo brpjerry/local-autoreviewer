@@ -98,6 +98,13 @@ class TokenFileTests(unittest.TestCase):
             tokens.get()
         self.assertTrue(any(hit.startswith("known-secret-") for hit in leakscan.scan(f"leaked {PAT}", tokens.seen)))
 
+    # Bugs caught: 0, False positives: 0
+    def test_leakscan_catches_google_oauth_tokens(self):
+        access = "ya29." + "aB3_~.-9" * 6
+        refresh = "1//0" + "gH7_-9Ab" * 6
+        self.assertIn("google-oauth-access", leakscan.scan(f"token: {access}"))
+        self.assertIn("google-oauth-refresh", leakscan.scan(f"token: {refresh}"))
+
     def test_gh_runs_with_the_token_in_the_file_and_redacts_that_one(self):
         self.write("ghp_first")
         github = GitHub(TokenFile(self.path), Path(self._tmp.name) / "gh-config")

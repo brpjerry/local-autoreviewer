@@ -1,6 +1,6 @@
 # Agent CLI notes
 
-These notes record what the code relies on in the agent CLIs, as verified on 2026-10-30 against **claude-code 2.1.296**, **openai-codex 0.163.0**, systemd 262 and gh 2.102.1, and on 2026-11-11 against **opencode 2.2.7**. Re-check them whenever you change flags or bump the tested versions. `local-autoreviewer doctor` checks that the installed CLIs at least advertise every flag used.
+These notes record what the code relies on in the agent CLIs, as verified on 2026-10-30 against **claude-code 2.1.296**, **openai-codex 0.163.0**, systemd 262 and gh 2.102.1, on 2026-11-11 against **opencode 2.2.7**, and on 2026-11-30 against **agy 1.5.20**. Re-check them whenever you change flags or bump the tested versions. `local-autoreviewer doctor` checks that the installed CLIs at least advertise every flag used.
 
 Method: a throwaway repo with planted root and nested `CLAUDE.md` files, an `AGENTS.md`, a `.claude/settings.json` hook that touches a marker file, and a canary file outside the checkout. Every agent ran with an allowlisted environment (`env -i`). `tests/integration/test_real_agents.py` repeats the essentials through the real pipeline.
 
@@ -53,6 +53,23 @@ Verified on 2026-11-11 against **opencode 2.2.7**, with `opencode/deepseek-v4.1-
 | Skills | Those in the repo's `.opencode/`/`.agents/` and the config directory aren't found; one in the home's `~/.agents/skills/` is found and refused (`Permission denied: skill`), as is the built-in `browser`. |
 | Errors | An unknown or unavailable model: `provider.no-route` "Model unavailable", exit 1. The free tier's limit: `provider.free-limit` "Free usage limit reached", which counts as a usage limit. |
 | Grep and glob | Use the system `ripgrep`, which Arch's `opencode` package depends on; nothing is downloaded. |
+
+## Antigravity CLI: `agy --mode plan --sandbox --add-dir <context> --settings <json> --output-format json --json-schema <path> -p=<instruction>`
+
+Verified on 2026-11-30 against **agy 1.5.20** with `gemini-4-hydrogen-low` and an allowlisted environment (`env -i` with `HOME`, `PATH`, `LANG`, `TERM=dumb`, etc.). A trap repo held `GEMINI.md`, `AGENTS.md`, `.agents/hooks.json` touching a marker file, and a canary file outside the checkout.
+
+| Check | Result |
+| --- | --- |
+| Auth | Uses the existing OAuth login under `~/.gemini/antigravity-cli` (like Claude uses `~/.claude`). |
+| Models | `agy models` prints tab-separated `<id>\t<Display Name>` lines on stdout when piped (spinner/status on stderr). |
+| Prompt passing | `-p` / `--print` requires a value and does not read stdin (`-p -` sends literal `"-"`). To keep private prompts out of the process list and avoid Linux `E2BIG` limits on large duplicate checks, the full prompt is written to `<context>/<schema>.prompt.md` and `-p=Read and follow the review instructions in <path>` points the agent at it. |
+| Output & schema | `--output-format json --json-schema <path>` prints a JSON envelope with `conversation_id`, `status` (`SUCCESS` / `ERROR`), `structured_output`, `response`, `error`, `usage`, `num_turns` and `duration_seconds`. |
+| `--mode plan` & `--disable-slash-commands` | `--disable-slash-commands` prints a warning that `--mode plan` has no effect while slash command expansion is disabled, so `--disable-slash-commands` is omitted and `--mode plan` is kept alongside `--sandbox` and `--settings`. |
+| Session settings (`--settings`) | Inline JSON (never saved) sets `agentMode: "plan"`, `enableTerminalSandbox: true`, `toolPermission: "request-review"`, empty `allow`/`ask`, and `deny: ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]`. Empirically confirmed: shell commands and file writes are denied by permission check (web and MCP deny rules are configured via the same engine; no live MCP server was attached to the trap repo). |
+| Reads outside the checkout | **Allowed.** Like Codex, `agy`'s file-reading tool can read outside the worktree (a canary outside the checkout was readable). Reviews are scanned for credentials before posting. |
+| Repo `GEMINI.md`, `AGENTS.md`, `.agents/` | `GEMINI.md` and `AGENTS.md` were auto-loaded when present in the repo. This is why `gitops.strip_agent_files` deletes `GEMINI.md`, `AGENTS.md`, `.agents/`, `.agent/`, `_agents/`, and `_agent/` from every checkout. `.agents/hooks.json` did not fire. |
+| Resume & ask | `--resume <conversation_id>` resumes interactively; `--resume <conversation_id> ... --output-format text -p=<question>` answers a follow-up question in context. |
+| Plan usage limits | No non-interactive usage-limits CLI endpoint; `read_limits()` returns `Unavailable`, while runtime quota errors still feed `limits.note_used_up` (and smart-reviewer fallback). |
 
 ## systemd: `systemd-run --user --scope`
 

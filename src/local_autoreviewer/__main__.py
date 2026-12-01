@@ -189,7 +189,7 @@ def cmd_review(args):
     cfg = load_config()
     repo, number = parse_ref(args.ref)
     repo_cfg = _repo_cfg(cfg, repo)
-    agents = _agents_arg(cfg, args.agent) or list(repo_cfg.agents)
+    explicit_agents = _agents_arg(cfg, args.agent)
     svc = build_services(cfg)
     locks = {}  # job_id -> held lock file; while it is held the worker leaves the job alone
     owned = []  # job ids whose rows committed (a rolled-back id may be reused by another process)
@@ -199,16 +199,25 @@ def cmd_review(args):
         # an older snapshot can't supersede them.
         with poll_mod.poll_lock(svc.state):
             pr = svc.github.pr_view(repo_cfg.name, number)
+            if explicit_agents is not None:
+                plan = [(agent, None) for agent in explicit_agents]
+            elif repo_cfg.smart_reviewer is not None:
+                chosen, fallback, why = repo_cfg.smart_reviewer.choose(pr.get("body") or "")
+                log.info("%s#%s: smart reviewer (%s)", repo_cfg.name, number, why)
+                plan = [(chosen, fallback)]
+            else:
+                plan = [(agent, None) for agent in repo_cfg.agents]
             conn = svc.connect()
             try:
-                for agent in agents:
+                for agent, fallback in plan:
                     with db.transaction(conn):
                         rerun = db.next_rerun(conn, repo_cfg.name, number, pr["headRefOid"], pr["baseRefName"],
                                               agent)
                         job_id = db.insert_job(conn, repo=repo_cfg.name, number=number, head_sha=pr["headRefOid"],
                                                base_ref=pr["baseRefName"], agent=agent,
                                                model=cfg.agents[agent].model, source=db.FOREGROUND,
-                                               not_before=svc.now(), now=svc.now(), post=args.post, rerun=rerun)
+                                               not_before=svc.now(), now=svc.now(), post=args.post, rerun=rerun,
+                                               fallback_agent=fallback)
                         db.update_job(conn, job_id, status="running", started_at=svc.now())
                         locks[job_id] = pipeline.hold_foreground_lock(svc.state, job_id)
                     owned.append(job_id)
@@ -217,8 +226,17 @@ def cmd_review(args):
         def notify(message):
             print(message, file=sys.stderr)
 
-        for job_id in owned:
-            pipeline.run_foreground(svc, job_id, notify=notify)
+        index = 0
+        while index < len(owned):
+            job_id = owned[index]
+            index += 1
+
+            def on_fallback(fb_id, fallback, lock_handle, *, skipped_id=job_id):
+                locks[fb_id] = lock_handle
+                owned.append(fb_id)
+                notify(f"job {skipped_id}: skipped due to usage limits; falling back to {fallback} (job {fb_id})")
+
+            pipeline.run_foreground(svc, job_id, notify=notify, on_fallback=on_fallback)
         for job_id in owned:  # a review that waited for one of the others, which then failed or was cancelled
             pipeline.finish_waiting(svc, job_id, notify=notify)
         merged = pipeline.preview_round(svc, owned, title=pr.get("title", "")) if not args.post else None
@@ -273,7 +291,8 @@ def cmd_enqueue(args):
         event = events.PrEvent(repo=repo_cfg.name, number=number, action="opened", head_sha=pr["headRefOid"],
                                base_ref=pr["baseRefName"], is_draft=pr["isDraft"],
                                author=(pr.get("author") or {}).get("login", ""), source="manual",
-                               force=args.force, agents=tuple(agents) if agents else None)
+                               force=args.force, agents=tuple(agents) if agents else None,
+                               pr_body=pr.get("body") or "")
         conn = svc.connect()
         try:
             with db.transaction(conn):
@@ -526,7 +545,11 @@ def cmd_config_check(args):
     cfg = load_config()
     print(f"config OK: {cfg.path}")
     for repo in cfg.repos.values():
-        print(f"  {repo.name}: agents={','.join(repo.agents)} authors={','.join(repo.authors)} post={repo.post}")
+        if repo.smart_reviewer is not None:
+            who = f"smart_reviewer=fallback:{repo.smart_reviewer.fallback} ({len(repo.smart_reviewer.rules)} rules)"
+        else:
+            who = f"agents={','.join(repo.agents)}"
+        print(f"  {repo.name}: {who} authors={','.join(repo.authors)} post={repo.post}")
     if not cfg.repos:
         print("  (no [[repo]] entries yet)")
     return 0
@@ -587,7 +610,7 @@ def cmd_doctor(args):
             report(True, f"{repo.name}: pull requests readable")
         except GitHubError as exc:
             report(False, f"{repo.name}: {exc}")
-    used = {agent for repo in cfg.repos.values() for agent in repo.agents} or set(cfg.agents)
+    used = {agent for repo in cfg.repos.values() for agent in repo.all_agents} or set(cfg.agents)
     for name in sorted(used):
         agent_cfg = cfg.agents[name]
         if not shutil.which(agent_cfg.command):
@@ -640,7 +663,7 @@ def _limits_line(cfg, name, agent):
 def build_parser():
     parser = argparse.ArgumentParser(prog="local-autoreviewer",
                                      description="Review your GitHub and Forgejo PRs with local Claude Code, "
-                                                 "Codex and OpenCode sessions.")
+                                                 "Codex, OpenCode and Antigravity sessions.")
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--version", action="version", version=f"%(prog)s {paths.read_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -654,7 +677,7 @@ def build_parser():
     p = sub.add_parser("review", help="review one PR now, in the foreground")
     p.add_argument("ref", help="owner/repo#N or PR URL")
     p.add_argument("--agent", action="append",
-                   help="agent to run, such as claude, codex, codex-sol or opencode; repeatable (default: the "
+                   help="agent to run, such as claude, codex, codex-sol, opencode or agy; repeatable (default: the "
                         "repo's)")
     p.add_argument("--post", action="store_true", help="post the review (default: save it locally only)")
     p.set_defaults(func=cmd_review)
@@ -662,7 +685,7 @@ def build_parser():
     p = sub.add_parser("enqueue", help="queue a review for the worker (any author)")
     p.add_argument("ref")
     p.add_argument("--agent", action="append",
-                   help="agent to run, such as claude, codex, codex-sol or opencode; repeatable (default: the "
+                   help="agent to run, such as claude, codex, codex-sol, opencode or agy; repeatable (default: the "
                         "repo's)")
     p.add_argument("--force", action="store_true", help="review again even if this head was reviewed")
     p.set_defaults(func=cmd_enqueue)

@@ -52,7 +52,7 @@ class ConfigTests(unittest.TestCase):
                        "claude-sonnet": {"model": "sonnet"}},
             "repo": [{"name": "a/b"}, {"name": "a/c", "agents": ["claude"]}],
         })
-        self.assertEqual(list(cfg.agents), ["claude", "codex", "opencode", "codex-sol", "claude-sonnet"])
+        self.assertEqual(list(cfg.agents), ["claude", "codex", "opencode", "agy", "codex-sol", "claude-sonnet"])
         sol = cfg.agents["codex-sol"]
         self.assertEqual((sol.type, sol.command, sol.model, sol.effort, sol.mode),
                          ("codex", "codex", "gpt-6.1-sol", "xhigh", "inline"))
@@ -104,6 +104,102 @@ class ConfigTests(unittest.TestCase):
     def test_toml_types(self):
         data = tomllib.loads('[defaults]\nmax_diff_bytes = 1_000\n[[repo]]\nname = "x/y"\n')
         self.assertEqual(config.parse(data).repo("x/y").max_diff_bytes, 1000)
+
+    # Bugs caught: 0, False positives: 0
+    def test_agy_reviewers(self):
+        cfg = config.parse({
+            "agents": {"agy": {"model": "gemini-4-neon-high", "effort": "high"},
+                       "agy-neon": {"model": "gemini-4-neon-xhigh"}},
+            "repo": [{"name": "a/b", "agents": ["claude", "agy", "agy-neon"]}],
+        })
+        self.assertEqual((cfg.agents["agy"].type, cfg.agents["agy"].command, cfg.agents["agy"].model,
+                          cfg.agents["agy"].effort), ("agy", "agy", "gemini-4-neon-high", "high"))
+        self.assertEqual((cfg.agents["agy-neon"].type, cfg.agents["agy-neon"].command, cfg.agents["agy-neon"].model),
+                         ("agy", "agy", "gemini-4-neon-xhigh"))
+        self.assertEqual(cfg.repo("a/b").agents, ("claude", "agy", "agy-neon"))
+        with self.assertRaisesRegex(config.ConfigError, "only codex supports 'inline'"):
+            config.parse({"agents": {"agy": {"mode": "inline"}}})
+
+    # Bugs caught: 0, False positives: 0
+    def test_smart_reviewer_config_and_inheritance(self):
+        toml_text = """
+        [agents.agy-neon]
+        model = "gemini-4-neon-high"
+
+        [defaults.smart_reviewer]
+        fallback = "codex"
+        rules = [
+          { match = ["claude", "opus"], agent = "agy-neon" },
+          { match = "neon", agent = "claude" },
+        ]
+
+        [[repo]]
+        name = "a/inherits"
+
+        [[repo]]
+        name = "a/static"
+        agents = ["claude", "codex"]
+
+        [[repo]]
+        name = "a/custom"
+        [repo.smart_reviewer]
+        fallback = "claude"
+        rules = [{ match = "claude", agent = "codex" }]
+        """
+        cfg = config.parse(tomllib.loads(toml_text))
+        inherits = cfg.repo("a/inherits")
+        self.assertEqual(inherits.agents, ())
+        self.assertIsNotNone(inherits.smart_reviewer)
+        self.assertEqual(inherits.smart_reviewer.fallback, "codex")
+        self.assertEqual(inherits.all_agents, ("agy-neon", "claude", "codex"))
+        static = cfg.repo("a/static")
+        self.assertIsNone(static.smart_reviewer)
+        self.assertEqual(static.agents, ("claude", "codex"))
+        self.assertEqual(static.all_agents, ("claude", "codex"))
+        custom = cfg.repo("a/custom")
+        self.assertEqual(custom.agents, ())
+        self.assertEqual(custom.smart_reviewer.fallback, "claude")
+        self.assertEqual(custom.all_agents, ("codex", "claude"))
+
+        # Repo enabling smart_reviewer overrides [defaults] agents cleanly.
+        cfg2 = config.parse({
+            "defaults": {"agents": ["claude", "codex"]},
+            "repo": [{"name": "a/smart", "smart_reviewer": {"fallback": "codex",
+                                                            "rules": [{"match": "neon", "agent": "claude"}]}}],
+        })
+        self.assertEqual(cfg2.repo("a/smart").agents, ())
+        self.assertIsNotNone(cfg2.repo("a/smart").smart_reviewer)
+
+    # Bugs caught: 0, False positives: 0
+    def test_smart_reviewer_validation_and_multi_reviewer_incompatibility(self):
+        rule = [{"match": "neon", "agent": "claude"}]
+        bad = [
+            {"defaults": {"agents": ["claude", "codex"], "smart_reviewer": {"fallback": "codex", "rules": rule}}},
+            {"defaults": {"agents": ["claude"], "smart_reviewer": {"fallback": "codex", "rules": rule}}},
+            {"repo": [{"name": "a/b", "agents": ["claude", "codex"],
+                       "smart_reviewer": {"fallback": "codex", "rules": rule}}]},
+            {"defaults": {"smart_reviewer": "codex"}},
+            {"defaults": {"smart_reviewer": {"rules": rule}}},  # missing fallback
+            {"defaults": {"smart_reviewer": {"fallback": "codex"}}},  # missing rules
+            {"defaults": {"smart_reviewer": {"fallback": "codex", "rules": []}}},  # empty rules
+            {"defaults": {"smart_reviewer": {"fallback": "codex-missing", "rules": rule}}},
+            {"defaults": {"smart_reviewer": {"fallback": "codex", "rules": [{"match": "x", "agent": "agy-missing"}]}}},
+            {"defaults": {"smart_reviewer": {"fallback": "codex", "rules": [{"match": "", "agent": "claude"}]}}},
+            {"defaults": {"smart_reviewer": {"fallback": "codex", "rules": [{"match": ["  "], "agent": "claude"}]}}},
+            {"defaults": {"smart_reviewer": {"fallback": "codex", "rules": [{"match": 123, "agent": "claude"}]}}},
+            {"defaults": {"smart_reviewer": {"fallback": "codex", "rules": [{"match": "x", "agent": "claude",
+                                                                             "extra": 1}]}}},
+            {"defaults": {"smart_reviewer": {"fallback": "codex", "rules": rule, "extra": True}}},
+        ]
+        for data in bad:
+            with self.subTest(data=data), self.assertRaises(config.ConfigError):
+                config.parse(data)
+        with self.assertRaisesRegex(config.ConfigError, "not compatible"):
+            config.parse({"defaults": {"agents": ["claude", "codex"],
+                                       "smart_reviewer": {"fallback": "codex", "rules": rule}}})
+        with self.assertRaisesRegex(config.ConfigError, r"add an \[agents\.agy-neon\] table"):
+            config.parse({"defaults": {"smart_reviewer": {"fallback": "codex",
+                                                          "rules": [{"match": "opus", "agent": "agy-neon"}]}}})
 
 
 if __name__ == "__main__":

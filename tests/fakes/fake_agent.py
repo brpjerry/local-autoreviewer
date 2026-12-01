@@ -111,6 +111,12 @@ def main():
     if argv[:1] == ["app-server"]:
         return app_server(mode)
     prompt = sys.stdin.read()
+    agy = any(arg.startswith("-p=") for arg in argv)
+    if agy:
+        prompt = next(arg[3:] for arg in argv if arg.startswith("-p="))
+        prefix = "Read and follow the review instructions in "
+        if prompt.startswith(prefix):
+            prompt = Path(prompt.removeprefix(prefix)).read_text(encoding="utf-8")
     with open(log, "a") as handle:
         handle.write(json.dumps({"argv": argv, "env": sorted(os.environ), "cwd": os.getcwd(),
                                  "prompt": prompt, "pid": os.getpid()}) + "\n")
@@ -174,6 +180,23 @@ def main():
         with open(value_after(argv, "-o"), "w") as handle:
             json.dump(review, handle)
         print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}))
+        return 0
+    if agy:
+        conv = value_after(argv, "--resume") or "conv-agy-123"
+        if mode == "ratelimit":
+            print(json.dumps({"conversation_id": conv, "status": "ERROR", "response": "",
+                              "error": "Antigravity usage limit reached", "num_turns": 0, "duration_seconds": 0.5,
+                              "usage": {"input_tokens": 0, "output_tokens": 0}}))
+            return 1
+        if mode == "throttle":
+            print(json.dumps({"conversation_id": conv, "status": "ERROR", "response": "",
+                              "error": "HTTP 429 rate limit exceeded", "num_turns": 0, "duration_seconds": 0.5,
+                              "usage": {"input_tokens": 0, "output_tokens": 0}}))
+            return 1
+        print(json.dumps({"conversation_id": conv, "status": "SUCCESS", "response": json.dumps(review),
+                          "structured_output": review, "num_turns": 2, "duration_seconds": 1.2,
+                          "usage": {"input_tokens": 12, "output_tokens": 6, "thinking_tokens": 3,
+                                    "cache_read_tokens": 4, "total_tokens": 18}}))
         return 0
     session = value_after(argv, "--session-id") or value_after(argv, "--resume") or "none"
     if mode == "ratelimit":
