@@ -313,13 +313,15 @@ class ParseTests(unittest.TestCase):
     def test_claude_used_up_plan_counts_as_used_up(self):
         """Claude Code 2.x names the model, not "usage limit", in its message; api_error says what happened."""
         claude, _ = agents()
-        self.write("agent.stdout", json.dumps({
-            "type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
-            "api_error": "usage_limit_reached", "session_id": "s",
-            "result": "You've hit your Fable limit · resets 5pm (America/Los_Angeles). Switch to another model."}))
-        result = claude.parse(RunResult(1, False, False, 1.0), self.paths, "s")
-        self.assertEqual(result.error_kind, "rate_limit")
-        self.assertTrue(limits.used_up(result.error))
+        for status in (429, None):  # api_error alone is enough
+            with self.subTest(api_error_status=status):
+                self.write("agent.stdout", json.dumps({
+                    "type": "result", "subtype": "success", "is_error": True, "api_error_status": status,
+                    "api_error": "usage_limit_reached", "session_id": "s",
+                    "result": "You've hit your Fable limit · resets 5pm (America/Los_Angeles). Switch models."}))
+                result = claude.parse(RunResult(1, False, False, 1.0), self.paths, "s")
+                self.assertEqual(result.error_kind, "rate_limit")
+                self.assertTrue(limits.used_up(result.error))
 
     def test_claude_garbage_output(self):
         claude, _ = agents()

@@ -15,7 +15,7 @@ Method: a throwaway repo with planted root and nested `CLAUDE.md` files, an `AGE
 | Project `.claude/settings.json` hooks | Did not fire. |
 | User-level hooks, plugins, status line | Did not run (`--restricted` ignores user/project/local settings files). |
 | `--session-id <uuid>` | Honoured. The session is stored under `~/.claude/projects/<cwd-slug>/`. |
-| `--output-format json --json-schema` | The result has `structured_output` (validated), `session_id`, `is_error`, `api_error_status`, `usage`, `total_cost_usd`. |
+| `--output-format json --json-schema` | The result has `structured_output` (validated), `session_id`, `is_error`, `api_error_status`, `api_error`, `usage`, `total_cost_usd`. |
 | `-p --resume <id>` | Continues the same session with its context. |
 
 ## Codex: `codex exec --ignore-user-config --ignore-rules --sandbox read-only …`

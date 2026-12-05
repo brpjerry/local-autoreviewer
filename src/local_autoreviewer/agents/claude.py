@@ -100,10 +100,10 @@ class ClaudeAgent:
             "num_turns": data.get("num_turns"), "duration_ms": data.get("duration_ms")})
         if data.get("is_error") or data.get("subtype") != "success":
             message = str(data.get("result") or data.get("subtype") or "error")
-            status = data.get("api_error_status")
-            result.error_kind = "rate_limit" if status == 429 else classify_error(message)
             # api_error names the cause, such as usage_limit_reached for a used-up plan.
             cause = f" ({data['api_error']})" if data.get("api_error") else ""
+            status = data.get("api_error_status")
+            result.error_kind = "rate_limit" if status == 429 else classify_error(f"{message}{cause}")
             result.error = f"{data.get('subtype')}: {message}{cause}"[:2000]
             return result
         structured = data.get("structured_output")

@@ -426,6 +426,37 @@ class SmartReviewerLifecycleTests(EnvTestCase):
                 pipeline.release_foreground_lock(self.state, fb_id, lock_handle)
 
     # Bugs caught: 0, False positives: 0
+    def test_foreground_without_a_reserve_hands_off_only_when_review_takes_the_fallback(self):
+        """`review` hands a used-up limit to the fallback only when it runs the fallback too (on_fallback);
+        otherwise it cancels rather than wait, as it did before."""
+        svc = self.make_smart_svc(claude="ratelimit", service={"min_limit_left": 0})
+        head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
+        self.github.set_pr(1, head, body="From: Gemini 4 Neon\n\nChange.")
+
+        def foreground_job():
+            conn = svc.connect()
+            with db.transaction(conn):
+                job_id = db.insert_job(conn, repo=REPO, number=1, head_sha=head, base_ref="main", agent="claude",
+                                       model="opus", source=db.FOREGROUND, not_before=self.clock(),
+                                       now=self.clock(), post=True, rerun=len(self.jobs(svc)),
+                                       fallback_agent="codex")
+                db.update_job(conn, job_id, status="running", started_at=self.clock())
+            conn.close()
+            return job_id
+
+        self.assertEqual(pipeline.run_foreground(svc, foreground_job(), sleep=self.fail), "cancelled")
+        self.assertEqual([j["agent"] for j in self.jobs(svc)], ["claude"])
+
+        created = []
+        try:
+            self.assertEqual(pipeline.run_foreground(svc, foreground_job(), sleep=self.fail,
+                                                     on_fallback=lambda *fb: created.append(fb)), "skipped")
+            self.assertEqual([fallback for _id, fallback, _lock in created], ["codex"])
+        finally:
+            for fb_id, _fallback, lock_handle in created:
+                pipeline.release_foreground_lock(self.state, fb_id, lock_handle)
+
+    # Bugs caught: 0, False positives: 0
     def test_cancelled_fallback_allows_reopen_review_on_same_head(self):
         svc = self.make_smart_svc()
         head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
