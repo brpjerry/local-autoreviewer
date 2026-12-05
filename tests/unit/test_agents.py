@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
 from tests.helpers import ROOT  # noqa: F401
-from local_autoreviewer import config
+from local_autoreviewer import config, limits
 from local_autoreviewer.agents import make_agent
 from local_autoreviewer.agents.base import JobPaths, agent_env, classify_error
 from local_autoreviewer.runner import RunResult
@@ -307,6 +308,20 @@ class ParseTests(unittest.TestCase):
                                    '"result":"limit","session_id":"s"}')
         result = claude.parse(RunResult(1, False, False, 1.0), self.paths, "s")
         self.assertEqual(result.error_kind, "rate_limit")
+
+    # Bugs caught: 0, False positives: 0
+    def test_claude_used_up_plan_counts_as_used_up(self):
+        """Claude Code 2.x names the model, not "usage limit", in its message; api_error says what happened."""
+        claude, _ = agents()
+        for status in (429, None):  # api_error alone is enough
+            with self.subTest(api_error_status=status):
+                self.write("agent.stdout", json.dumps({
+                    "type": "result", "subtype": "success", "is_error": True, "api_error_status": status,
+                    "api_error": "usage_limit_reached", "session_id": "s",
+                    "result": "You've hit your Fable limit · resets 5pm (America/Los_Angeles). Switch models."}))
+                result = claude.parse(RunResult(1, False, False, 1.0), self.paths, "s")
+                self.assertEqual(result.error_kind, "rate_limit")
+                self.assertTrue(limits.used_up(result.error))
 
     def test_claude_garbage_output(self):
         claude, _ = agents()

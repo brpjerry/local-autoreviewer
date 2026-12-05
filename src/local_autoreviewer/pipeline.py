@@ -158,6 +158,14 @@ def _note_too_large(svc, job, reason):
 _FOREGROUND_FALLBACK = threading.local()
 
 
+def _can_fall_back(svc, job):
+    """Whether a review skipped for a plan limit hands off to its smart-reviewer fallback (see _finish_outcome)."""
+    fallback = job["fallback_agent"]
+    if not fallback or fallback == job["agent"] or fallback not in svc.config.agents:
+        return False
+    return job["source"] != db.FOREGROUND or getattr(_FOREGROUND_FALLBACK, "enabled", False)
+
+
 def _finish_outcome(conn, svc, job, outcome):
     """Finish a job for an Outcome, atomically queuing its smart-reviewer fallback on a plan-limit skip."""
     fallback = job["fallback_agent"] if outcome.limit_skipped else None
@@ -626,9 +634,10 @@ def _author_comments(svc, job, pr):
 
 def _check_limits(svc, job, agent):
     """Skip the review when one of its plan's usage limits is nearly used up, so the operator keeps a reserve
-    (service.min_limit_left percent of each). Unknown limits don't stop it."""
+    (service.min_limit_left percent of each). Unknown limits don't stop it. Without a reserve, only a review
+    that can hand off to its fallback is skipped, when its agent found a limit used up a moment ago."""
     reserve = svc.config.service.min_limit_left
-    if reserve <= 0:
+    if reserve <= 0 and not _can_fall_back(svc, job):
         return
     now, model, label = svc.now(), svc.config.agents[job["agent"]].model, review.agent_label(job["agent"])
     # No review runs, so none counts towards the daily cap; unless an earlier attempt of this job ran its agent.
@@ -636,7 +645,7 @@ def _check_limits(svc, job, agent):
     if limits.hit_recently(agent, model, now):
         raise Outcome("skipped", f"{label} found a usage limit used up in the last {limits.FRESH // 60} minutes; "
                                  "not reviewed", limit_skipped=True, **uncounted)
-    low = limits.low(svc.limits(agent, now), model, reserve, now)
+    low = limits.low(svc.limits(agent, now), model, reserve, now) if reserve > 0 else None
     if low:
         raise Outcome("skipped", f"{label}'s {limits.describe(low, now)}, under the {reserve}% kept for you "
                                  "(min_limit_left); not reviewed", limit_skipped=True, **uncounted)
@@ -743,8 +752,9 @@ def _run(conn, svc, job, cancel):
     if run.timed_out:
         return _retry(conn, svc, job, f"timed out after {cfg.service.review_timeout}s")
     if result.error_kind == "rate_limit":
-        # A used-up limit is under any reserve: skip, as _check_limits would. A brief throttle is waited out.
-        if cfg.service.min_limit_left > 0 and limits.used_up(result.error):
+        # A used-up limit is under any reserve: skip, as _check_limits would, and hand off to the fallback if
+        # there is one. Without a reserve or a fallback it is waited out, as is a brief throttle.
+        if limits.used_up(result.error) and (cfg.service.min_limit_left > 0 or _can_fall_back(svc, job)):
             limits.note_used_up(agent, cfg.agents[job["agent"]].model, svc.now())
             raise Outcome("skipped", f"{review.agent_label(job['agent'])} found a usage limit used up "
                                      f"({result.error[:300]}); not reviewed", limit_skipped=True)

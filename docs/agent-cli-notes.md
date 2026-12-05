@@ -15,7 +15,7 @@ Method: a throwaway repo with planted root and nested `CLAUDE.md` files, an `AGE
 | Project `.claude/settings.json` hooks | Did not fire. |
 | User-level hooks, plugins, status line | Did not run (`--restricted` ignores user/project/local settings files). |
 | `--session-id <uuid>` | Honoured. The session is stored under `~/.claude/projects/<cwd-slug>/`. |
-| `--output-format json --json-schema` | The result has `structured_output` (validated), `session_id`, `is_error`, `api_error_status`, `usage`, `total_cost_usd`. |
+| `--output-format json --json-schema` | The result has `structured_output` (validated), `session_id`, `is_error`, `api_error_status`, `api_error`, `usage`, `total_cost_usd`. |
 | `-p --resume <id>` | Continues the same session with its context. |
 
 ## Codex: `codex exec --ignore-user-config --ignore-rules --sandbox read-only …`
@@ -100,4 +100,4 @@ A small review took about 25 s with Claude Haiku and about 28 s with Codex at lo
 
 ## Not yet verified
 
-- The exact shape of usage-limit errors from each CLI. Parsing is defensive: `api_error_status == 429` or usage-limit wording counts as a usage limit. Wording that says the plan is used up ("usage limit", "limit reached", "quota", "free limit") skips the review; anything else, such as "rate limit exceeded", is deferred for 30 minutes. Seen: OpenCode's free tier answers `provider.free-limit` "Free usage limit reached".
+- The exact shape of usage-limit errors from each CLI. Parsing is defensive: `api_error_status == 429` or usage-limit wording counts as a usage limit. Wording that says the plan is used up ("usage limit", "limit reached", "quota", "free limit") skips the review; anything else, such as "rate limit exceeded", is deferred for 30 minutes. Seen: OpenCode's free tier answers `provider.free-limit` "Free usage limit reached". Seen (2026-12-04): Claude Code's used-up plan answers `is_error: true`, `api_error_status: 429`, `api_error: "usage_limit_reached"` and a result naming the model, not "usage limit" ("You've hit your Fable limit · resets 5pm (America/Los_Angeles)…"); the adapter appends `api_error` to the error so it counts as used up.

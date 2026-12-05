@@ -195,6 +195,44 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         self.assertEqual(len(self.jobs(svc)), 2)
 
     # Bugs caught: 0, False positives: 0
+    def test_without_a_reserve_a_used_up_limit_still_hands_off_to_the_fallback(self):
+        """min_limit_left = 0 keeps no reserve, but a reviewer whose plan is used up still hands off, and its
+        next reviews hand off without starting. The fallback has nothing to hand off to, so it waits."""
+        svc = self.make_smart_svc(claude="ratelimit", codex="ratelimit", service={"min_limit_left": 0})
+        head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
+        self.github.set_pr(1, head, body="From: Gemini 4 Neon\n\nChange.")
+        poll_mod.poll(svc)
+
+        def run(job_id):
+            conn = svc.connect()
+            with db.transaction(conn):
+                db.update_job(conn, job_id, status="running", started_at=self.clock())
+            conn.close()
+            return pipeline.run_job(svc, job_id, pipeline.CancelToken())
+
+        (primary,) = self.jobs(svc)
+        self.assertEqual(run(primary["id"]), "skipped")
+        _, fb = self.jobs(svc)
+        self.assertEqual((fb["agent"], fb["status"]), ("codex", "queued"))
+        self.assertEqual(len(self.agent_log("claude")), 1)
+
+        # Codex is out too, and has no fallback: deferred, not skipped, so it is reviewed once the plan resets.
+        self.assertEqual(run(fb["id"]), "queued")
+        fb = self.jobs(svc)[1]
+        self.assertEqual((fb["attempts"], fb["not_before"]), (0, self.clock() + pipeline.RATE_LIMIT_BACKOFF))
+        self.assertEqual(len(self.jobs(svc)), 2)
+
+        # Another PR for Claude within 10 minutes hands off without starting Claude.
+        head2 = self.remote.open_pr(2, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v3\n"})
+        self.github.set_pr(2, head2, body="From: GPT-6.2\n\nChange.")
+        poll_mod.poll(svc)
+        (second,) = self.jobs(svc, "number=? AND agent='claude'", 2)
+        self.assertEqual(run(second["id"]), "skipped")
+        self.assertIn("in the last 10 minutes", self.jobs(svc, "id=?", second["id"])[0]["reason"])
+        self.assertEqual(len(self.agent_log("claude")), 1)
+        self.assertEqual([j["agent"] for j in self.jobs(svc, "number=?", 2)], ["claude", "codex"])
+
+    # Bugs caught: 0, False positives: 0
     def test_enqueue_and_review_use_smart_choice_and_respect_explicit_agent_override(self):
         svc = self.make_smart_svc()
         head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
@@ -383,6 +421,37 @@ class SmartReviewerLifecycleTests(EnvTestCase):
             self.assertEqual(len(rows), 3)
             self.assertEqual((rows[2]["agent"], rows[2]["status"], rows[2]["source"], rows[2]["fallback_agent"]),
                              ("claude", "queued", "poll", "codex"))
+        finally:
+            for fb_id, _fallback, lock_handle in created:
+                pipeline.release_foreground_lock(self.state, fb_id, lock_handle)
+
+    # Bugs caught: 0, False positives: 0
+    def test_foreground_without_a_reserve_hands_off_only_when_review_takes_the_fallback(self):
+        """`review` hands a used-up limit to the fallback only when it runs the fallback too (on_fallback);
+        otherwise it cancels rather than wait, as it did before."""
+        svc = self.make_smart_svc(claude="ratelimit", service={"min_limit_left": 0})
+        head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
+        self.github.set_pr(1, head, body="From: Gemini 4 Neon\n\nChange.")
+
+        def foreground_job():
+            conn = svc.connect()
+            with db.transaction(conn):
+                job_id = db.insert_job(conn, repo=REPO, number=1, head_sha=head, base_ref="main", agent="claude",
+                                       model="opus", source=db.FOREGROUND, not_before=self.clock(),
+                                       now=self.clock(), post=True, rerun=len(self.jobs(svc)),
+                                       fallback_agent="codex")
+                db.update_job(conn, job_id, status="running", started_at=self.clock())
+            conn.close()
+            return job_id
+
+        self.assertEqual(pipeline.run_foreground(svc, foreground_job(), sleep=self.fail), "cancelled")
+        self.assertEqual([j["agent"] for j in self.jobs(svc)], ["claude"])
+
+        created = []
+        try:
+            self.assertEqual(pipeline.run_foreground(svc, foreground_job(), sleep=self.fail,
+                                                     on_fallback=lambda *fb: created.append(fb)), "skipped")
+            self.assertEqual([fallback for _id, fallback, _lock in created], ["codex"])
         finally:
             for fb_id, _fallback, lock_handle in created:
                 pipeline.release_foreground_lock(self.state, fb_id, lock_handle)
