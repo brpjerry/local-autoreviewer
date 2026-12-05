@@ -47,7 +47,7 @@ def revision():
     if env_rev:
         return env_rev
     rev_file = ROOT / ".source-revision"
-    if rev_file.is_file():
+    if not (ROOT / ".git").exists() and rev_file.is_file():
         file_rev = rev_file.read_text().strip()
         if file_rev:
             return file_rev
@@ -69,14 +69,18 @@ def _pep440_variants(ver, pre):
 
 
 def resolve_pkgver_pkgrel(version, tag=None, pkgrel=None):
-    if not re.fullmatch(r"[0-9][A-Za-z0-9.]*", version):
+    if pre_match := PRERELEASE_TAG_RE.fullmatch(f"v{version}"):
+        pkgver = f"{pre_match.group('ver')}{pre_match.group('pre').replace('.', '')}"
+    else:
+        pkgver = version
+
+    if not re.fullmatch(r"[0-9][A-Za-z0-9.]*", pkgver):
         raise ValueError(f"Unsupported pacman version: {version!r}")
 
     explicit_pkgrel = pkgrel if pkgrel is not None else (os.environ.get("PKGBUILD_PKGREL", "").strip() or None)
     if explicit_pkgrel is not None and not PKGREL_RE.match(explicit_pkgrel):
         raise ValueError(f"Unsupported pkgrel: {explicit_pkgrel!r}")
 
-    pkgver = version
     resolved_pkgrel = explicit_pkgrel or "1"
 
     if tag is not None:

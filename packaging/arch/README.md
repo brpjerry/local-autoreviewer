@@ -13,7 +13,7 @@ Installing enables nothing and creates no configuration. There is no install scr
 - a reproducible `local-autoreviewer.tar.gz` of the tracked files plus `.source-revision`;
 - a `PKGBUILD` generated from `PKGBUILD.in`, with the version from `pyproject.toml`, the package release (`--pkgrel` / `PKGBUILD_PKGREL`, defaulting to `1`), and the archive's SHA-256.
 
-With `--tag vX.Y.Z` (or `vX.Y.Z-N` for Arch rebuilds), it refuses a tag that doesn't match the version.
+With `--tag`, it accepts release tags `vX.Y.Z`, Arch rebuilds `vX.Y.Z-N` starting at `N=2`, and prereleases such as `vX.Y.Z-rc.1`, refusing any tag that doesn't match the version.
 
 CI (`.github/workflows/ci.yml`) builds and verifies the package using the shared `brpjerry/workflows` `arch-build` and `arch-check` composite actions in clean Arch Linux containers:
 1. `arch-build` (`source-mode: prepare`) runs `prepare.py` and `makepkg` as an unprivileged user, whose `check()` runs the offline test suite;
@@ -29,10 +29,16 @@ cd /tmp/local-autoreviewer-pkg && makepkg -si
 
 ## Releases
 
-Pushing a tag `vX.Y.Z` (or `vX.Y.Z-N` for an Arch packaging rebuild) that matches `version` in `pyproject.toml` runs `.github/workflows/release.yml`. It validates the tag and release notes via `preflight`, runs the full CI workflow (Python test matrix plus Arch package build and verification), and publishes the GitHub release via `publish-release`:
+Pushing a tag `vX.Y.Z`, an Arch packaging rebuild `vX.Y.Z-N` (`N >= 2`), or a prerelease such as `vX.Y.Z-rc.1` that matches `version` in `pyproject.toml` runs `.github/workflows/release.yml`. It validates the tag and release notes via `preflight`, runs the full CI workflow (Python test matrix plus Arch package build and verification), and publishes the GitHub release via `publish-release`:
 - notes from `release-notes/<tag>.md`;
 - `local-autoreviewer-<pkgver>-<pkgrel>-any.pkg.tar.zst`;
 - unified `SHA256SUMS`.
+
+To publish an existing or historical tag manually so the workflow definition and packaging scripts match that tag's revision, run:
+
+```sh
+gh workflow run release.yml --ref "$tag" -f tag="$tag"
+```
 
 ## Upgrades and rollback
 
