@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 ENV_ALLOWLIST = ("HOME", "PATH", "LANG", "LC_ALL", "USER", "LOGNAME", "XDG_RUNTIME_DIR",
                  "DBUS_SESSION_BUS_ADDRESS", "TZ")
 # Every usage-limit error: a used-up plan (see limits.used_up) and a brief throttle alike.
-_RATE_LIMIT_RE = re.compile(r"usage limit|rate.?limit|too many requests|\b429\b|quota|limit reached|"
+_RATE_LIMIT_RE = re.compile(r"usage.?limit|rate.?limit|too many requests|\b429\b|quota|limit.?reached|"
                             r"out of (?:credits|usage)|free.?limit|credit balance", re.IGNORECASE)
 
 

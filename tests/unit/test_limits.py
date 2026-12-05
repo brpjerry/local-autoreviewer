@@ -68,6 +68,7 @@ class LimitTests(unittest.TestCase):
         for message, used in (("provider.free-limit Free usage limit reached. Connect a provider", True),
                               ("You've hit your usage limit. Try again later.", True),
                               ("success: Claude AI usage limit reached|1800003600", True),
+                              ("success: You've hit your Fable limit · resets 5pm (usage_limit_reached)", True),
                               ("insufficient_quota", True), ("You're out of credits", True),
                               ("provider.rate-limit Rate limit exceeded", False),
                               ("HTTP 429 Too Many Requests", False), ("", False), (None, False)):

@@ -80,8 +80,8 @@ def read(agent, now):
 
 # An agent's error that says the plan is used up, as opposed to a brief throttle ("rate limit exceeded", HTTP 429)
 # that a later retry gets past.
-_USED_UP_RE = re.compile(r"usage limit|limit reached|quota|out of (?:credits|usage)|free.?limit|credit balance",
-                         re.IGNORECASE)
+_USED_UP_RE = re.compile(r"usage.?limit|limit.?reached|quota|out of (?:credits|usage)|free.?limit|"
+                         r"credit balance", re.IGNORECASE)
 _hits = {}  # (limits_key, model) -> when a review on that login and model found a limit used up
 
 
