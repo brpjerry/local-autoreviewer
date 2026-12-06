@@ -17,10 +17,12 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 jobs:
   preflight:
-    uses: brpjerry/workflows/.github/workflows/release-preflight.yml@b0e216e847ffbee3e994bab7638e86550e9c9b41
+    uses: brpjerry/workflows/.github/workflows/release-preflight.yml@6988ee9056ebf0b152e20ad6b1327476c2768080
     with:
       dispatch-tag: ${{ inputs.tag }}
       manifest-path: pyproject.toml
@@ -42,7 +44,7 @@ jobs:
     needs: [preflight, ci]
     permissions:
       contents: write
-    uses: brpjerry/workflows/.github/workflows/release-publish.yml@b0e216e847ffbee3e994bab7638e86550e9c9b41
+    uses: brpjerry/workflows/.github/workflows/release-publish.yml@6988ee9056ebf0b152e20ad6b1327476c2768080
     with:
       tag: ${{ needs.preflight.outputs.tag }}
       commit: ${{ needs.preflight.outputs.commit }}
