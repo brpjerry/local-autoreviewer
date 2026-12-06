@@ -27,6 +27,8 @@ python packaging/arch/prepare.py /tmp/local-autoreviewer-pkg
 cd /tmp/local-autoreviewer-pkg && makepkg -si
 ```
 
+This always builds package release 1. To reproduce an Arch rebuild tag `vX.Y.Z-N` locally, set `pkgrel=N` in the staged `PKGBUILD` before `makepkg -si`, as the release workflow does; otherwise pacman and the worker see the same `X.Y.Z-1` as the original release.
+
 ## Releases
 
 Pushing a tag `vX.Y.Z`, an Arch packaging rebuild `vX.Y.Z-N` (`N >= 2`), or a prerelease such as `vX.Y.Z-rc.1` that matches `version` in `pyproject.toml` runs `.github/workflows/release.yml`. It validates the tag and release notes via `release-preflight.yml`, runs the full CI workflow (Python test matrix plus Arch package build and verification), and publishes the GitHub release via `release-publish.yml`:

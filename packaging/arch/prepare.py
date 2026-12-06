@@ -53,11 +53,17 @@ def revision():
     return head.strip() + ("-dirty" if dirty else "")
 
 
-def prepare(destination, tag=None):
-    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-    pkgver = re.sub(r"-(alpha|beta|rc)\.?([0-9]*)$", r"\1\2", version)
+def pacman_version(version):
+    """The pkgver for a project version: a hyphenated prerelease such as 0.15.0-rc.2 loses its hyphen and dot."""
+    pkgver = re.sub(r"^([0-9]+(?:\.[0-9]+)*)-(alpha|beta|rc)(?:\.?([0-9]+))?\Z", r"\1\2\3", version)
     if not re.fullmatch(r"[0-9][A-Za-z0-9.]*", pkgver):
         raise ValueError(f"Unsupported pacman version: {version!r}")
+    return pkgver
+
+
+def prepare(destination, tag=None):
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    pkgver = pacman_version(version)
     if tag is not None and tag != f"v{version}":
         raise ValueError(f"Release tag {tag!r} does not match project version {version!r}")
     mtime = int(os.environ.get("SOURCE_DATE_EPOCH") or _git("log", "-1", "--format=%ct") or 0)
@@ -81,7 +87,6 @@ def prepare(destination, tag=None):
 
     recipe = (ROOT / "packaging/arch/PKGBUILD.in").read_text()
     for key, value in {"VERSION": pkgver,
-                       "PKGREL": "1",
                        "SHA256": hashlib.sha256(archive_path.read_bytes()).hexdigest()}.items():
         recipe = recipe.replace(f"@{key}@", value)
     (destination / "PKGBUILD").write_text(recipe)
