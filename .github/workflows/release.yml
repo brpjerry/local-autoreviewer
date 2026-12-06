@@ -15,73 +15,31 @@ permissions:
 
 jobs:
   preflight:
-    name: Preflight
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      tag: ${{ steps.preflight.outputs.tag }}
-      commit: ${{ steps.preflight.outputs.commit }}
-      pkgver: ${{ steps.preflight.outputs.pkgver }}
-      pkgrel: ${{ steps.preflight.outputs.pkgrel }}
-      arch-only: ${{ steps.preflight.outputs.arch-only }}
-      prerelease: ${{ steps.preflight.outputs.prerelease }}
-      notes-file: ${{ steps.preflight.outputs.notes-file }}
-    steps:
-      - name: Checkout tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
-          persist-credentials: false
-
-      - name: Validate release metadata
-        id: preflight
-        uses: brpjerry/workflows/actions/preflight@087c3641dcdb1bdb30f7f7c556433b45c75442eb
-        with:
-          tag: ${{ inputs.tag || github.ref_name }}
-          manifest-path: pyproject.toml
-          require-notes: 'true'
+    uses: brpjerry/workflows/.github/workflows/release-preflight.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    with:
+      dispatch-tag: ${{ inputs.tag }}
+      manifest-path: pyproject.toml
+      require-notes: true
+      allow-pkgrel-override: true
 
   ci:
     needs: [preflight]
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.preflight.outputs.commit }}
-      tag: ${{ needs.preflight.outputs.tag }}
       pkgver: ${{ needs.preflight.outputs.pkgver }}
       pkgrel: ${{ needs.preflight.outputs.pkgrel }}
       release-mode: true
 
   publish:
-    name: Publish GitHub Release
     needs: [preflight, ci]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
       contents: write
-    concurrency:
-      group: publish-${{ needs.preflight.outputs.tag }}
-      cancel-in-progress: false
-    steps:
-      - name: Checkout release commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.preflight.outputs.commit }}
-          persist-credentials: false
-
-      - name: Download release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-arch
-          path: artifacts
-
-      - name: Publish release
-        uses: brpjerry/workflows/actions/publish-release@087c3641dcdb1bdb30f7f7c556433b45c75442eb
-        with:
-          tag: ${{ needs.preflight.outputs.tag }}
-          commit: ${{ needs.preflight.outputs.commit }}
-          title: local-autoreviewer ${{ needs.preflight.outputs.tag }}
-          files-dir: artifacts
-          notes-file: ${{ needs.preflight.outputs.notes-file }}
-          prerelease: ${{ needs.preflight.outputs.prerelease }}
-          mark-latest: ${{ needs.preflight.outputs.arch-only != 'true' }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+    uses: brpjerry/workflows/.github/workflows/release-publish.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    with:
+      tag: ${{ needs.preflight.outputs.tag }}
+      commit: ${{ needs.preflight.outputs.commit }}
+      title: local-autoreviewer ${{ needs.preflight.outputs.tag }}
+      notes-file: ${{ needs.preflight.outputs.notes-file }}
+      prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
+      mark-latest: ${{ needs.preflight.outputs.arch-only != 'true' }}

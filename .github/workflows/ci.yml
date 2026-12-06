@@ -10,9 +10,6 @@ on:
       ref:
         type: string
         default: ''
-      tag:
-        type: string
-        default: ''
       pkgver:
         type: string
         default: ''
@@ -55,37 +52,13 @@ jobs:
         run: python -m unittest discover -s tests -t . -v
 
   arch-package:
-    name: Arch package
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
-
-      - name: Build Arch package
-        uses: brpjerry/workflows/actions/arch-build@087c3641dcdb1bdb30f7f7c556433b45c75442eb
-        with:
-          pkgbuild-dir: packaging/arch
-          output-dir: dist
-          source-mode: prepare
-          prepare-cmd: 'python3 packaging/arch/prepare.py /build ${RELEASE_TAG:+--tag "$RELEASE_TAG"}'
-          tag: ${{ inputs.tag }}
-          pkgver: ${{ inputs.pkgver }}
-          pkgrel: ${{ inputs.pkgrel }}
-
-      - name: Verify Arch package
-        uses: brpjerry/workflows/actions/arch-check@087c3641dcdb1bdb30f7f7c556433b45c75442eb
-        with:
-          packages-dir: dist
-          check-script: packaging/arch/check.sh
-          check-source-revision: 'true'
-
-      - name: Upload built package artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ inputs.release-mode && 'release-arch' || 'ci-arch' }}
-          path: dist/*.pkg.tar.zst
-          if-no-files-found: error
+    uses: brpjerry/workflows/.github/workflows/arch-package.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    with:
+      ref: ${{ inputs.ref }}
+      source-mode: prepare
+      prepare-cmd: python packaging/arch/prepare.py /build
+      pkgver: ${{ inputs.pkgver }}
+      pkgrel: ${{ inputs.pkgrel }}
+      check-source-revision: true
+      release-mode: ${{ inputs.release-mode == true }}
+      timeout-minutes: 20

@@ -18,11 +18,6 @@ ROOT = Path(__file__).resolve().parents[2]
 INCLUDE = ("bin/", "src/", "prompts/", "systemd/", "tests/", "docs/", "config.example.toml",
            "README.md", "LICENSE", "tools/replay")
 
-NORMAL_TAG_RE = re.compile(r"^v(?P<ver>[0-9]+(?:\.[0-9]+)*)\Z")
-ARCH_REBUILD_TAG_RE = re.compile(r"^v(?P<ver>[0-9]+(?:\.[0-9]+)*)-(?P<pkgrel>[2-9]|[1-9][0-9]+)\Z")
-PRERELEASE_TAG_RE = re.compile(r"^v(?P<ver>[0-9]+(?:\.[0-9]+)*)-(?P<pre>(?:alpha|beta|rc)(?:\.[0-9]+|[0-9]+)?)\Z")
-PKGREL_RE = re.compile(r"^[1-9][0-9]*(?:\.[0-9]+)?\Z")
-
 
 def _git(*args):
     proc = subprocess.run(["git", "-c", "safe.directory=*", "-C", str(ROOT), *args],
@@ -58,64 +53,13 @@ def revision():
     return head.strip() + ("-dirty" if dirty else "")
 
 
-def _pep440_variants(ver, pre):
-    compact = pre.replace(".", "")
-    variants = {f"{ver}-{pre}", f"{ver}{compact}"}
-    for prefix, short in (("alpha", "a"), ("beta", "b"), ("rc", "rc")):
-        if compact.startswith(prefix):
-            suffix = compact[len(prefix):]
-            variants.add(f"{ver}{short}{suffix}" if suffix else f"{ver}{short}0")
-    return variants
-
-
-def resolve_pkgver_pkgrel(version, tag=None, pkgrel=None):
-    if pre_match := PRERELEASE_TAG_RE.fullmatch(f"v{version}"):
-        pkgver = f"{pre_match.group('ver')}{pre_match.group('pre').replace('.', '')}"
-    else:
-        pkgver = version
-
+def prepare(destination, tag=None):
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    pkgver = re.sub(r"-(alpha|beta|rc)\.?([0-9]*)$", r"\1\2", version)
     if not re.fullmatch(r"[0-9][A-Za-z0-9.]*", pkgver):
         raise ValueError(f"Unsupported pacman version: {version!r}")
-
-    explicit_pkgrel = pkgrel if pkgrel is not None else (os.environ.get("PKGBUILD_PKGREL", "").strip() or None)
-    if explicit_pkgrel is not None and not PKGREL_RE.match(explicit_pkgrel):
-        raise ValueError(f"Unsupported pkgrel: {explicit_pkgrel!r}")
-
-    resolved_pkgrel = explicit_pkgrel or "1"
-
-    if tag is not None:
-        match = NORMAL_TAG_RE.match(tag)
-        if match:
-            if match.group("ver") != version:
-                raise ValueError(f"Release tag {tag!r} does not match project version {version!r}")
-            expected_pkgrel = "1"
-        elif match := ARCH_REBUILD_TAG_RE.match(tag):
-            if match.group("ver") != version:
-                raise ValueError(f"Release tag {tag!r} does not match project version {version!r}")
-            expected_pkgrel = match.group("pkgrel")
-        elif match := PRERELEASE_TAG_RE.match(tag):
-            ver, pre = match.group("ver"), match.group("pre")
-            if version not in _pep440_variants(ver, pre):
-                raise ValueError(f"Release tag {tag!r} does not match project version {version!r}")
-            pkgver = f"{ver}{pre.replace('.', '')}"
-            expected_pkgrel = "1"
-        else:
-            raise ValueError(f"Unsupported release tag {tag!r} for project version {version!r}")
-
-        if explicit_pkgrel is not None and explicit_pkgrel != expected_pkgrel:
-            raise ValueError(f"Explicit pkgrel {explicit_pkgrel!r} does not match tag {tag!r} (expected {expected_pkgrel!r})")
-        resolved_pkgrel = expected_pkgrel
-
-    env_pkgver = os.environ.get("PKGBUILD_PKGVER", "").strip()
-    if env_pkgver and env_pkgver != pkgver:
-        raise ValueError(f"PKGBUILD_PKGVER {env_pkgver!r} does not match resolved pkgver {pkgver!r}")
-
-    return pkgver, resolved_pkgrel
-
-
-def prepare(destination, tag=None, pkgrel=None):
-    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-    pkgver, resolved_pkgrel = resolve_pkgver_pkgrel(version, tag=tag, pkgrel=pkgrel)
+    if tag is not None and tag != f"v{version}":
+        raise ValueError(f"Release tag {tag!r} does not match project version {version!r}")
     mtime = int(os.environ.get("SOURCE_DATE_EPOCH") or _git("log", "-1", "--format=%ct") or 0)
 
     def add(archive, name, data, mode):
@@ -137,17 +81,16 @@ def prepare(destination, tag=None, pkgrel=None):
 
     recipe = (ROOT / "packaging/arch/PKGBUILD.in").read_text()
     for key, value in {"VERSION": pkgver,
-                       "PKGREL": resolved_pkgrel,
+                       "PKGREL": "1",
                        "SHA256": hashlib.sha256(archive_path.read_bytes()).hexdigest()}.items():
         recipe = recipe.replace(f"@{key}@", value)
     (destination / "PKGBUILD").write_text(recipe)
-    return f"{pkgver}-{resolved_pkgrel}"
+    return pkgver
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--tag", help="require an exact match with the release version (supports vX.Y.Z, vX.Y.Z-N, vX.Y.Z-rc.N)")
-    parser.add_argument("--pkgrel", help="Arch package release number (defaults to PKGBUILD_PKGREL or 1)")
+    parser.add_argument("--tag", help="require an exact match with the release version")
     args = parser.parse_args()
-    print(f"Staged local-autoreviewer {prepare(args.destination, args.tag, args.pkgrel)} in {args.destination}")
+    print(f"Staged local-autoreviewer {prepare(args.destination, args.tag)} in {args.destination}")
