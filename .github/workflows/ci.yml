@@ -19,6 +19,9 @@ on:
       release-mode:
         type: boolean
         default: false
+      skip-ci:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +33,7 @@ concurrency:
 jobs:
   test:
     name: Unit tests (Python ${{ matrix.python-version }})
+    if: ${{ !inputs.skip-ci }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -52,7 +56,7 @@ jobs:
         run: python -m unittest discover -s tests -t . -v
 
   arch-package:
-    uses: brpjerry/workflows/.github/workflows/arch-package.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    uses: brpjerry/workflows/.github/workflows/arch-package.yml@b0e216e847ffbee3e994bab7638e86550e9c9b41
     with:
       ref: ${{ inputs.ref }}
       source-mode: prepare
