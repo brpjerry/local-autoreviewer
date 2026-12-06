@@ -9,18 +9,24 @@ on:
         description: 'Release tag (e.g. v0.14.1 or v0.14.1-2)'
         required: true
         type: string
+      run-ci:
+        description: 'Force full CI tests to run even on minor, patch, or Arch rebuild tags'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   preflight:
-    uses: brpjerry/workflows/.github/workflows/release-preflight.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    uses: brpjerry/workflows/.github/workflows/release-preflight.yml@b0e216e847ffbee3e994bab7638e86550e9c9b41
     with:
       dispatch-tag: ${{ inputs.tag }}
       manifest-path: pyproject.toml
       require-notes: true
       allow-pkgrel-override: true
+      force-ci: ${{ inputs.run-ci == true }}
 
   ci:
     needs: [preflight]
@@ -30,12 +36,13 @@ jobs:
       pkgver: ${{ needs.preflight.outputs.pkgver }}
       pkgrel: ${{ needs.preflight.outputs.pkgrel }}
       release-mode: true
+      skip-ci: ${{ needs.preflight.outputs.skip-ci == 'true' }}
 
   publish:
     needs: [preflight, ci]
     permissions:
       contents: write
-    uses: brpjerry/workflows/.github/workflows/release-publish.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    uses: brpjerry/workflows/.github/workflows/release-publish.yml@b0e216e847ffbee3e994bab7638e86550e9c9b41
     with:
       tag: ${{ needs.preflight.outputs.tag }}
       commit: ${{ needs.preflight.outputs.commit }}
