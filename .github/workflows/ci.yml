@@ -5,26 +5,60 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      pkgver:
+        type: string
+        default: ''
+      pkgrel:
+        type: string
+        default: ''
+      release-mode:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
+    name: Unit tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         # 3.11 is the floor (tomllib); the latest is what Arch ships.
         python-version: ["3.11", "3.14"]
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
-      - uses: actions/setup-python@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+
       - name: Run the offline test suite
         run: python -m unittest discover -s tests -t . -v
 
-  pacman:
-    uses: ./.github/workflows/pacman.yml
+  arch-package:
+    uses: brpjerry/workflows/.github/workflows/arch-package.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    with:
+      ref: ${{ inputs.ref }}
+      source-mode: prepare
+      prepare-cmd: python packaging/arch/prepare.py /build
+      pkgver: ${{ inputs.pkgver }}
+      pkgrel: ${{ inputs.pkgrel }}
+      check-source-revision: true
+      release-mode: ${{ inputs.release-mode == true }}
+      timeout-minutes: 20

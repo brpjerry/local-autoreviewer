@@ -11,23 +11,14 @@ Installing enables nothing and creates no configuration. There is no install scr
 
 `prepare.py` stages a build from the checked-out source with no network access:
 - a reproducible `local-autoreviewer.tar.gz` of the tracked files plus `.source-revision`;
-- a `PKGBUILD` generated from `PKGBUILD.in`, with the version from `pyproject.toml` and the archive's SHA-256.
+- a `PKGBUILD` generated from `PKGBUILD.in`, with the version from `pyproject.toml`, `pkgrel=1`, and the archive's SHA-256.
 
-With `--tag vX.Y.Z`, it refuses a tag that doesn't match the version.
+With `--tag vX.Y.Z`, it refuses a tag that doesn't match `pyproject.toml`.
 
-`build.sh` runs the whole flow inside a fresh `archlinux:base-devel` container. It:
-1. stages the build;
-2. runs `makepkg` as an unprivileged user, whose `check()` runs the offline test suite;
-3. installs the result;
-4. runs `check.sh`: `pacman -Qk`, namcap errors, the expected files, an import smoke test from outside the source tree, a validation of `config.example.toml`, `systemd-analyze --user verify`, and a check that nothing was enabled or configured;
-5. writes the package and `SHA256SUMS` to the output directory.
-
-CI (`.github/workflows/pacman.yml`) runs exactly this. To run it locally:
-
-```sh
-podman run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" docker.io/library/archlinux:base-devel \
-    bash /src/packaging/arch/build.sh /out
-```
+CI (`.github/workflows/ci.yml`) builds and verifies the package via the shared `brpjerry/workflows` `arch-package.yml` reusable workflow in clean Arch Linux containers:
+1. `arch-build` (`source-mode: prepare`) runs `prepare.py`, stamps release `pkgver`/`pkgrel` onto `PKGBUILD` when supplied, and runs `makepkg` as an unprivileged user, whose `check()` runs the offline test suite;
+2. `arch-check` installs the built `.pkg.tar.zst` into a fresh Arch container, verifies `pacman -Qkk`, `.PKGINFO` license metadata, `/usr/share/doc/local-autoreviewer/source-revision`, `namcap` errors, `systemd-analyze --user verify`, and that no units were auto-enabled;
+3. `check.sh` runs as an unprivileged `tester` user from `/tmp` to verify expected installed files, Python syntax/imports outside the source tree, `config.example.toml` via `local-autoreviewer config-check`, and that no user config or state was created.
 
 For a quick build on an Arch machine without containers:
 
@@ -38,10 +29,16 @@ cd /tmp/local-autoreviewer-pkg && makepkg -si
 
 ## Releases
 
-Pushing a tag `vX.Y.Z` that matches `version` in `pyproject.toml` runs `.github/workflows/release.yml`. It builds and checks the package, then creates the GitHub release:
-- notes from `release-notes/vX.Y.Z.md` plus generated notes;
-- `local-autoreviewer-X.Y.Z-1-any.pkg.tar.zst`;
-- `SHA256SUMS`.
+Pushing a tag `vX.Y.Z`, an Arch packaging rebuild `vX.Y.Z-N` (`N >= 2`), or a prerelease such as `vX.Y.Z-rc.1` that matches `version` in `pyproject.toml` runs `.github/workflows/release.yml`. It validates the tag and release notes via `release-preflight.yml`, runs the full CI workflow (Python test matrix plus Arch package build and verification), and publishes the GitHub release via `release-publish.yml`:
+- notes from `release-notes/<tag>.md`;
+- `local-autoreviewer-<pkgver>-<pkgrel>-any.pkg.tar.zst`;
+- unified `SHA256SUMS`.
+
+To publish an existing or historical tag manually so the workflow definition and packaging scripts match that tag's revision, run:
+
+```sh
+gh workflow run release.yml --ref "$tag" -f tag="$tag"
+```
 
 ## Upgrades and rollback
 

@@ -38,6 +38,14 @@ def source_files():
 
 
 def revision():
+    env_rev = os.environ.get("SOURCE_REVISION", "").strip()
+    if env_rev:
+        return env_rev
+    rev_file = ROOT / ".source-revision"
+    if not (ROOT / ".git").exists() and rev_file.is_file():
+        file_rev = rev_file.read_text().strip()
+        if file_rev:
+            return file_rev
     head = _git("rev-parse", "HEAD")
     if not head:
         return "unknown"
@@ -47,7 +55,8 @@ def revision():
 
 def prepare(destination, tag=None):
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-    if not re.fullmatch(r"[0-9][A-Za-z0-9.]*", version):
+    pkgver = re.sub(r"-(alpha|beta|rc)\.?([0-9]*)$", r"\1\2", version)
+    if not re.fullmatch(r"[0-9][A-Za-z0-9.]*", pkgver):
         raise ValueError(f"Unsupported pacman version: {version!r}")
     if tag is not None and tag != f"v{version}":
         raise ValueError(f"Release tag {tag!r} does not match project version {version!r}")
@@ -71,11 +80,12 @@ def prepare(destination, tag=None):
             add(archive, ".source-revision", (revision() + "\n").encode(), 0o644)
 
     recipe = (ROOT / "packaging/arch/PKGBUILD.in").read_text()
-    for key, value in {"VERSION": version,
+    for key, value in {"VERSION": pkgver,
+                       "PKGREL": "1",
                        "SHA256": hashlib.sha256(archive_path.read_bytes()).hexdigest()}.items():
         recipe = recipe.replace(f"@{key}@", value)
     (destination / "PKGBUILD").write_text(recipe)
-    return version
+    return pkgver
 
 
 if __name__ == "__main__":

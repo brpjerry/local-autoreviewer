@@ -2,46 +2,44 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: 'Release tag (e.g. v0.14.1 or v0.14.1-2)'
         required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  pacman:
-    uses: ./.github/workflows/pacman.yml
+  preflight:
+    uses: brpjerry/workflows/.github/workflows/release-preflight.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
     with:
-      ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
-      tag: ${{ github.event.inputs.tag || github.ref_name }}
+      dispatch-tag: ${{ inputs.tag }}
+      manifest-path: pyproject.toml
+      require-notes: true
+      allow-pkgrel-override: true
+
+  ci:
+    needs: [preflight]
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.preflight.outputs.commit }}
+      pkgver: ${{ needs.preflight.outputs.pkgver }}
+      pkgrel: ${{ needs.preflight.outputs.pkgrel }}
+      release-mode: true
 
   publish:
-    needs: [pacman]
-    runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: local-autoreviewer-pacman
-          path: dist
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          notes_file="release-notes/$TAG.md"
-          test -f "$notes_file" || { echo "Missing release notes: $notes_file" >&2; exit 1; }
-          gh release create "$TAG" \
-            --verify-tag \
-            --title "local-autoreviewer $TAG" \
-            --generate-notes \
-            --notes-file "$notes_file" \
-            dist/*.pkg.tar.zst dist/SHA256SUMS
+    needs: [preflight, ci]
+    permissions:
+      contents: write
+    uses: brpjerry/workflows/.github/workflows/release-publish.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    with:
+      tag: ${{ needs.preflight.outputs.tag }}
+      commit: ${{ needs.preflight.outputs.commit }}
+      title: local-autoreviewer ${{ needs.preflight.outputs.tag }}
+      notes-file: ${{ needs.preflight.outputs.notes-file }}
+      prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
+      mark-latest: ${{ needs.preflight.outputs.arch-only != 'true' }}
