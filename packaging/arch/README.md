@@ -16,7 +16,7 @@ Installing enables nothing and creates no configuration. There is no install scr
 With `--tag vX.Y.Z`, it refuses a tag that doesn't match `pyproject.toml`.
 
 CI (`.github/workflows/ci.yml`) builds and verifies the package via the shared `brpjerry/workflows` `arch-package.yml` reusable workflow in clean Arch Linux containers:
-1. `arch-build` (`source-mode: prepare`) runs `prepare.py`, stamps release `pkgver`/`pkgrel` onto `PKGBUILD` when supplied, and runs `makepkg` as an unprivileged user, whose `check()` runs the offline test suite;
+1. `arch-build` (`source-mode: prepare`) runs `prepare.py`, stamps release `pkgver`/`pkgrel` onto `PKGBUILD` when supplied, and runs `makepkg` as an unprivileged user, whose `check()` runs the offline test suite (skipped with `--nocheck` on minor, patch, and Arch rebuild releases);
 2. `arch-check` installs the built `.pkg.tar.zst` into a fresh Arch container, verifies `pacman -Qkk`, `.PKGINFO` license metadata, `/usr/share/doc/local-autoreviewer/source-revision`, `namcap` errors, `systemd-analyze --user verify`, and that no units were auto-enabled;
 3. `check.sh` runs as an unprivileged `tester` user from `/tmp` to verify expected installed files, Python syntax/imports outside the source tree, `config.example.toml` via `local-autoreviewer config-check`, and that no user config or state was created.
 
@@ -31,7 +31,7 @@ This always builds package release 1. To reproduce an Arch rebuild tag `vX.Y.Z-N
 
 ## Releases
 
-Pushing a tag `vX.Y.Z`, an Arch packaging rebuild `vX.Y.Z-N` (`N >= 2`), or a prerelease such as `vX.Y.Z-rc.1` that matches `version` in `pyproject.toml` runs `.github/workflows/release.yml`. It validates the tag and release notes via `release-preflight.yml`, runs the full CI workflow (Python test matrix plus Arch package build and verification), and publishes the GitHub release via `release-publish.yml`:
+Pushing a tag `vX.Y.Z`, an Arch packaging rebuild `vX.Y.Z-N` (`N >= 2`), or a prerelease such as `vX.Y.Z-rc.1` that matches `version` in `pyproject.toml` runs `.github/workflows/release.yml`. It validates the tag and release notes via `release-preflight.yml`, runs the CI workflow, and publishes the GitHub release via `release-publish.yml`. Major releases (`vX.0.0`) and prereleases run the full CI (Python test matrix plus Arch package build with `check()` and package verification). Minor, patch, and Arch rebuild releases skip the Python test matrix and `makepkg check()`, building and verifying the package only after preflight confirms a green CI run for the tagged commit or its merged PR (pass `-f run-ci=true` on manual dispatch to force the full CI run):
 - notes from `release-notes/<tag>.md`;
 - `local-autoreviewer-<pkgver>-<pkgrel>-any.pkg.tar.zst`;
 - unified `SHA256SUMS`.

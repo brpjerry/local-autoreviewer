@@ -17,11 +17,13 @@ on:
 
 permissions:
   contents: read
-  actions: read
-  pull-requests: read
 
 jobs:
   preflight:
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     uses: brpjerry/workflows/.github/workflows/release-preflight.yml@6988ee9056ebf0b152e20ad6b1327476c2768080
     with:
       dispatch-tag: ${{ inputs.tag }}
