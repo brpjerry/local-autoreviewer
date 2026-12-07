@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.helpers import OWNER, REPO, EnvTestCase, agent_command, git, make_config
-from local_autoreviewer import db, events, pipeline, review
+from local_autoreviewer import db, events, pipeline, review, stats
 from local_autoreviewer.config import ConfigWatcher
 from local_autoreviewer.github import GitHubError
 from local_autoreviewer.worker import Worker
@@ -189,6 +189,7 @@ class PipelineTests(EnvTestCase):
         status, job = run("ratelimit")  # a brief throttle: waited out, as before, without using an attempt
         self.assertEqual((status, job["attempts"]), ("queued", 0))
         self.assertIn("retry: usage limit: provider.rate-limit Rate limit exceeded", job["reason"])
+        self.assertEqual(stats.outcome(status, job["reason"]), "retry_limit")
 
     def test_codex_and_opencode_reviews_are_posted_as_one(self):
         svc, ids = self.queue(agents=("codex", "opencode"))
@@ -220,6 +221,7 @@ class PipelineTests(EnvTestCase):
         reason = self.job(svc, ids[0])["reason"]
         self.assertIn("Codex's weekly limit 8% left, resets ", reason)
         self.assertIn("under the 10% kept for you (min_limit_left); not reviewed", reason)
+        self.assertEqual(stats.outcome("skipped", reason), "limit")
         self.assertEqual(self.agent_log("codex"), [])
         self.assertFalse(Path(pipeline.job_paths(self.state, ids[0]).worktree).exists())  # stopped before checkout
         self.assertEqual(pipeline.run_job(svc, ids[1], pipeline.CancelToken()), "posted")  # not waiting for Codex
@@ -351,6 +353,7 @@ class PipelineTests(EnvTestCase):
             self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "skipped")
         self.assertIn("Claude Code found a usage limit used up (success: Claude usage limit reached); not reviewed",
                       self.job(svc, job_id)["reason"])
+        self.assertEqual(stats.outcome("skipped", self.job(svc, job_id)["reason"]), "limit")
         self.assertIn("on opus found a usage limit used up; its next reviews are skipped for 10 minutes",
                       logs.output[0])
         self.assertEqual(len(self.agent_log("claude")), 1)
@@ -365,6 +368,7 @@ class PipelineTests(EnvTestCase):
         self.assertEqual(pipeline.run_job(svc, later, pipeline.CancelToken()), "skipped")
         self.assertIn("Claude Code found a usage limit used up in the last 10 minutes; not reviewed",
                       self.job(svc, later)["reason"])
+        self.assertEqual(stats.outcome("skipped", self.job(svc, later)["reason"]), "limit")
         self.assertIsNone(self.job(svc, later)["started_at"])  # it didn't start, so it isn't counted
         self.assertEqual(len(self.agent_log("claude")), 1)  # it didn't start
         self.assertEqual(limits._readings[claude.limits_key()][1], [])  # the login's reading stands
@@ -402,6 +406,7 @@ class PipelineTests(EnvTestCase):
         self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "queued")
         self.assertEqual(self.job(svc, job_id)["attempts"], 1)
         self.assertIn("boom", self.job(svc, job_id)["error"])
+        self.assertEqual(stats.outcome("queued", self.job(svc, job_id)["reason"]), "retry")
         self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "failed")
 
     def test_bad_structured_output_retries(self):
@@ -842,6 +847,9 @@ class PipelineTests(EnvTestCase):
         self.assertEqual(code, 0)
         self.assertIn("job 1 [claude]: skipped — posting disabled", out.getvalue())
         self.assertIn(f"  review: {pipeline.job_paths(self.state, 1).out}/review.md", out.getvalue())
+        conn = svc.connect()
+        self.assertEqual(stats.outcome("skipped", db.get_job(conn, 1)["reason"]), "not_posted")
+        conn.close()
 
     # Bugs caught: 0, False positives: 1
     def test_long_wait_cancel_keeps_a_status_a_poll_just_set(self):
@@ -1247,6 +1255,7 @@ class PipelineTests(EnvTestCase):
             self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "skipped")
             self.assertEqual((len(self.github.posted), len(self.notices())), (1, 1))
             self.assertTrue(self.job(svc, job_id)["reason"].startswith(pipeline.TOO_LARGE))
+            self.assertEqual(stats.outcome("skipped", self.job(svc, job_id)["reason"]), "too_large")
             self.push({"sub/x.py": f"X = {n + 2}\n"})
         svc, (job_id,) = self.queue(post=False)  # a trial: nothing reaches the PR
         self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "skipped")
@@ -1346,6 +1355,14 @@ class PipelineTests(EnvTestCase):
         self.github.set_pr(1, self.head, state="CLOSED")
         svc, (job_id,) = self.queue()
         self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "cancelled")
+        self.assertEqual(stats.outcome("cancelled", self.job(svc, job_id)["reason"]), "closed")
+
+    # Bugs caught: 0, False positives: 0
+    def test_merged_pr_is_cancelled(self):
+        self.github.set_pr(1, self.head, state="MERGED")
+        svc, (job_id,) = self.queue()
+        self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "cancelled")
+        self.assertEqual(stats.outcome("cancelled", self.job(svc, job_id)["reason"]), "merged")
 
 
 class WorkerTests(EnvTestCase):
