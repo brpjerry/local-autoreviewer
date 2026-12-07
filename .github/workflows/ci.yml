@@ -56,13 +56,14 @@ jobs:
         run: python -m unittest discover -s tests -t . -v
 
   arch-package:
-    uses: brpjerry/workflows/.github/workflows/arch-package.yml@b0e216e847ffbee3e994bab7638e86550e9c9b41
+    uses: brpjerry/workflows/.github/workflows/arch-package.yml@6988ee9056ebf0b152e20ad6b1327476c2768080
     with:
       ref: ${{ inputs.ref }}
       source-mode: prepare
       prepare-cmd: python packaging/arch/prepare.py /build
       pkgver: ${{ inputs.pkgver }}
       pkgrel: ${{ inputs.pkgrel }}
+      nocheck: ${{ inputs.skip-ci == true }}
       check-source-revision: true
       release-mode: ${{ inputs.release-mode == true }}
       timeout-minutes: 20
