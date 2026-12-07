@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config as config_mod
-from . import db, events, feedback, forges, leakscan, limits, maintenance, paths, pipeline
+from . import db, events, feedback, forges, leakscan, limits, maintenance, paths, pipeline, stats
 from .agents import make_agent
 from .config import ConfigError, ConfigWatcher
 from .github import GitHub, GitHubError, TokenFile, read_token
@@ -314,7 +314,8 @@ def cmd_status(args):
         active = [dict(r) for r in conn.execute(
             f"SELECT * FROM jobs WHERE status IN ({','.join('?' * len(db.ACTIVE))}) ORDER BY id",
             db.ACTIVE)]
-        recent = [dict(r) for r in conn.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (args.limit,))]
+        recent = [dict(r) for r in conn.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?",
+                                                 (-1 if args.all else args.limit,))]
         last_poll = db.kv_get(conn, "last_poll")
     finally:
         conn.close()
@@ -331,6 +332,54 @@ def cmd_status(args):
         detail = job["review_url"] or job["reason"]
         if detail:
             print(f"       {detail[:160]}")
+    return 0
+
+
+def _local(text):
+    """An ISO 8601 time from stats as the operator's local date and time."""
+    if not text:
+        return "never"
+    return datetime.fromisoformat(text).astimezone().strftime("%b %-d, %-I:%M %p")
+
+
+def cmd_stats(args):
+    state = paths.state_dir()
+    try:
+        worker_updated = json.loads((state / "status.json").read_text()).get("updated")
+    except (OSError, ValueError, AttributeError):
+        worker_updated = None
+    conn = db.connect(state / "state.sqlite3")
+    try:
+        doc = stats.summary(conn, load_config(), time.time(), version=paths.read_version(),
+                            worker_updated=worker_updated, limit=args.limit)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(doc, indent=2))
+        return 0
+    counts = ", ".join(f"{n} {status}" for status, n in doc["by_status"].items())
+    print(f"local-autoreviewer {doc['version']}{' (paused)' if doc['paused'] else ''}; "
+          f"last poll {_local(doc['last_poll'])}; worker updated {_local(doc['worker_updated'])}")
+    print(f"jobs: {counts or 'none'}")
+    print(f"feedback: {doc['feedback']['items']} items on {doc['feedback']['prs']} PRs")
+    print(f"\nreviewers (daily cap {doc['daily_cap']}):")
+    for r in doc["reviewers"]:
+        model = " ".join(part for part in (r["model"], r["effort"]) if part) or "not configured"
+        print(f"  {r['label']} [{r['agent']}] ({model})")
+        median = f"{r['median_seconds'] // 60}m{r['median_seconds'] % 60:02d}s" if r["median_seconds"] else "-"
+        print(f"    posted {r['posted']} ({r['full_reviews']} full, {r['follow_ups']} follow-ups); "
+              f"today {r['started_today']} started, {r['posted_today']} posted; median {median}")
+        limit = f"; last {_local(r['last_limit_skip'])}" if r["last_limit_skip"] else ""
+        print(f"    limit skips {r['limit_skips']}{limit}; handed to fallback {r['handed_to_fallback']}; "
+              f"waiting on a limit {r['waiting_on_limit']}")
+        if r["findings_per_full_review"]:
+            per = ", ".join(f"{n} {key.replace('_', ' ')}" for key, n in r["findings_per_full_review"].items())
+            print(f"    per full review: {per}")
+    print("\nrepos:")
+    for r in doc["repos"]:
+        found = r["findings"]
+        print(f"  {r['repo']}: {r['prs']} PRs, {r['posted']} posted, last {_local(r['last_posted'])}; "
+              f"findings {found['blocker']} blocker, {found['major']} major, {found['minor']} minor")
     return 0
 
 
@@ -693,7 +742,14 @@ def build_parser():
     p = sub.add_parser("status", help="show recent jobs")
     p.add_argument("--json", action="store_true")
     p.add_argument("-n", "--limit", type=int, default=15)
+    p.add_argument("--all", action="store_true", help="show every job")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("stats", help="review statistics per reviewer and repo (--json adds every job)")
+    p.add_argument("--json", action="store_true",
+                   help="the statistics and every job, without agent error or review text")
+    p.add_argument("-n", "--limit", type=int, help="with --json: only the newest N jobs (statistics cover all)")
+    p.set_defaults(func=cmd_stats)
 
     p = sub.add_parser("resume", help="continue a review's agent session interactively")
     p.add_argument("job", type=int)
