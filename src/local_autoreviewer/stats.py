@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The job list and review statistics for `status --all` and `stats`, from the state database.
+"""The job list and review statistics for `stats`, from the state database.
 
 Fit to publish on a trusted LAN: a job's outcome is a short code the service derives from its own wording, and
 no agent error text, review text, file path or session ID is included."""
@@ -29,14 +29,13 @@ def outcome(status, reason):
             return "not_posted"
         return "other"
     if status == "cancelled":
-        if "PR is merged" in reason:
-            return "merged"
-        if "PR closed" in reason or "PR is closed" in reason:
-            return "closed"
-        if "PR is a draft" in reason:
-            return "draft"
-        return "other"
-    if status in ("queued", "waiting") and reason.startswith("retry: "):
+        # Exact matches: a cancelled foreground run's reason can quote other text. A combined post's jobs get
+        # "with job N: " in front.
+        if reason.startswith("with job ") and ": " in reason:
+            reason = reason.split(": ", 1)[1]
+        return {"PR is merged": "merged", "PR closed": "closed", "PR is closed": "closed",
+                "PR is a draft": "draft"}.get(reason, "other")
+    if status == "queued" and reason.startswith("retry: "):
         return "retry_limit" if reason.startswith("retry: usage limit") else "retry"
     return None
 
@@ -66,7 +65,7 @@ def jobs(conn):
     return [{
         "id": row["id"], "repo": row["repo"], "number": row["number"], "head_sha": row["head_sha"],
         "base_ref": row["base_ref"], "agent": row["agent"], "model": row["model"], "effort": row["effort"],
-        "source": row["source"], "trial": db.is_trial(row), "posted_to_pr": bool(row["post"]),
+        "source": row["source"], "trial": db.is_trial(row), "post": bool(row["post"]),
         "rerun": row["rerun"], "status": row["status"],
         "outcome": outcome(row["status"], row["reason"]), "kind": row["review_kind"],
         "trivial": bool(row["trivial"]), "attempts": row["attempts"],
@@ -93,7 +92,8 @@ def _reviewers(cfg, all_jobs, day):
     names = list(cfg.agents) + sorted({j["agent"] for j in all_jobs if not j["trial"]} - set(cfg.agents))
     reviewers = []
     for name in names:
-        mine = [j for j in all_jobs if j["agent"] == name and not j["trial"]]
+        everything = [j for j in all_jobs if j["agent"] == name]
+        mine = [j for j in everything if not j["trial"]]
         posted = [j for j in mine if j["status"] == "posted"]
         full = [j for j in posted if j["kind"] == "full"]
         limited = [j for j in mine if j["outcome"] == "limit"]
@@ -104,8 +104,8 @@ def _reviewers(cfg, all_jobs, day):
             "model": agent_cfg.model if agent_cfg else None, "effort": agent_cfg.effort if agent_cfg else None,
             "jobs": len(mine), "by_status": _counts(mine, "status"),
             "posted": len(posted), "full_reviews": len(full), "follow_ups": len(posted) - len(full),
-            # Counted as the daily cap counts: reviews started since local midnight.
-            "started_today": sum(1 for j in mine if j["started_at"] and j["started_at"] >= day),
+            # Counted as the daily cap counts: reviews started since local midnight, trials too.
+            "started_today": sum(1 for j in everything if j["started_at"] and j["started_at"] >= day),
             "posted_today": sum(1 for j in posted if j["posted_at"] and j["posted_at"] >= day),
             "limit_skips": len(limited),
             "last_limit_skip": max((j["finished_at"] for j in limited if j["finished_at"]), default=None),
@@ -119,7 +119,14 @@ def _reviewers(cfg, all_jobs, day):
     return reviewers
 
 
-def _repos(all_jobs):
+def _repos(conn, all_jobs):
+    # A finding the duplicate check merged into another reviewer's counts once per repo.
+    unique = {}
+    for row in conn.execute("SELECT j.repo, COALESCE(f.severity, f.kind) AS key, COUNT(*) AS n FROM findings f "
+                            f"JOIN jobs j ON j.id=f.job_id WHERE j.status='posted' AND NOT {db.TRIAL_SQL} "
+                            "AND f.duplicate_of IS NULL GROUP BY j.repo, key", (db.FOREGROUND,)):
+        if row["key"] in FINDING_KEYS:
+            unique.setdefault(row["repo"], dict.fromkeys(FINDING_KEYS, 0))[row["key"]] = row["n"]
     repos = {}
     for j in all_jobs:
         if not j["trial"]:
@@ -129,7 +136,7 @@ def _repos(all_jobs):
         "prs": len({j["number"] for j in mine}),
         "posted": sum(1 for j in mine if j["status"] == "posted"),
         "last_posted": max((j["posted_at"] for j in mine if j["posted_at"]), default=None),
-        "findings": _sum_findings([j for j in mine if j["status"] == "posted"]),
+        "findings": unique.get(repo, dict.fromkeys(FINDING_KEYS, 0)),
     } for repo, mine in sorted(repos.items())]
 
 
@@ -155,7 +162,7 @@ def summary(conn, cfg, now, *, version, worker_updated=None, limit=None):
         "daily_cap": cfg.service.max_reviews_per_day, "min_limit_left": cfg.service.min_limit_left,
         "by_status": _counts(all_jobs, "status"),
         "reviewers": _reviewers(cfg, all_jobs, start_of_local_day(now)),
-        "repos": _repos(all_jobs),
+        "repos": _repos(conn, all_jobs),
         "feedback": {"items": feedback["items"], "prs": feedback["prs"]},
         "jobs": all_jobs if limit is None else all_jobs[:limit],
     }

@@ -27,14 +27,15 @@ class StatsTests(unittest.TestCase):
         self.cfg = config.parse({"agents": {"claude": {"model": "opus", "effort": "high"}, "codex-sol": {}},
                                  "service": {"max_reviews_per_day": 40}})
 
-    def job(self, agent="claude", number=1, sha="a", post=True, source="poll", findings=(), **fields):
+    def job(self, agent="claude", number=1, sha="a", post=True, source="poll", findings=(), duplicates=0, **fields):
         job_id = db.insert_job(self.conn, repo="o/r", number=number, head_sha=sha * 40, base_ref="main",
                                agent=agent, model="opus", source=source, not_before=0, now=NOW - 7200,
                                post=post)
         db.update_job(self.conn, job_id, **fields)
         for position, (kind, severity) in enumerate(findings):
-            self.conn.execute("INSERT INTO findings (job_id, kind, position, severity, title) VALUES (?, ?, ?, ?, ?)",
-                              (job_id, kind, position, severity, "t"))
+            self.conn.execute("INSERT INTO findings (job_id, kind, position, severity, title, duplicate_of) "
+                              "VALUES (?, ?, ?, ?, ?, ?)", (job_id, kind, position, severity, "t",
+                                                            1 if position < duplicates else None))
         return job_id
 
     # Bugs caught: 0, False positives: 0
@@ -47,6 +48,7 @@ class StatsTests(unittest.TestCase):
                 ("skipped", "posting disabled; review saved to /x/review.md", "not_posted"),
                 ("cancelled", "with job 279: PR is merged", "merged"), ("cancelled", "PR closed", "closed"),
                 ("cancelled", "PR is a draft", "draft"), ("cancelled", "cancelled by hand", "other"),
+                ("cancelled", "not waiting 30 min in the foreground; retry: gh said: PR is merged", "other"),
                 ("queued", f"retry: usage limit: {AGENT_TEXT}", "retry_limit"),
                 ("queued", "retry: timed out after 2400s", "retry"), ("queued", None, None),
                 ("posted", "review posted", None), ("failed", "giving up after 3 attempts: boom", None)):
@@ -76,10 +78,15 @@ class StatsTests(unittest.TestCase):
                  usage_json=json.dumps({"seconds": 300}), findings=[("regression", "minor")])
         self.job(sha="c", status="skipped", handed_to_fallback=1, finished_at=today,
                  reason="Claude Code found a usage limit used up in the last 10 minutes; not reviewed")
-        self.job(sha="c", agent="codex", status="posted", started_at=today, posted_at=today)
+        self.job(sha="c", agent="codex", status="posted", started_at=today, posted_at=today,
+                 findings=[("finding", "major"), ("finding", "minor")], duplicates=1)  # merged into claude's
         self.job(sha="d", number=2, status="queued", reason="retry: usage limit: busy")
         self.job(sha="e", number=3, status="posted", post=False, source=db.FOREGROUND, started_at=today)  # trial
         self.job(sha="f", agent="codex-terra", status="skipped", post=False)  # unposted, no longer configured
+        for github_id, number in ((1, 1), (2, 1), (3, 2)):
+            self.conn.execute("INSERT INTO feedback (repo, number, source, github_id, author, created_at, body, "
+                              "collected_at) VALUES ('o/r', ?, 'comment', ?, 'me', 0, 'Review feedback', 0)",
+                              (number, github_id))
         doc = stats.summary(self.conn, self.cfg, NOW, version="1.0", limit=2)
 
         # Configured reviewers in config order, then the others that ran a review.
@@ -89,19 +96,22 @@ class StatsTests(unittest.TestCase):
         self.assertEqual((claude["label"], claude["model"], claude["effort"], terra["configured"], terra["model"]),
                          ("Claude Code", "opus", "high", False, None))
         self.assertEqual((claude["jobs"], claude["posted"], claude["full_reviews"], claude["follow_ups"]), (4, 2, 1, 1))
-        self.assertEqual((claude["started_today"], claude["posted_today"]), (1, 1))
+        self.assertEqual((claude["started_today"], claude["posted_today"]), (2, 1))  # the cap counts trials
         self.assertEqual((claude["limit_skips"], claude["handed_to_fallback"], claude["waiting_on_limit"]), (1, 1, 1))
         self.assertEqual(claude["last_limit_skip"], cli.iso(today))
         self.assertEqual(claude["median_seconds"], 200)
         self.assertEqual(claude["findings"],
                          {"blocker": 0, "major": 1, "minor": 2, "nit": 1, "question": 0, "test_gap": 1})
         self.assertEqual(claude["findings_per_full_review"]["minor"], 1)  # the follow-up's regression isn't in it
+        self.assertEqual(doc["reviewers"][1]["findings"]["major"], 1)  # each reviewer's own count
         (repo,) = doc["repos"]
+        self.assertEqual((repo["findings"]["major"], repo["findings"]["minor"]), (1, 3))  # duplicate counted once
+        self.assertEqual(doc["feedback"], {"items": 3, "prs": 2})
         self.assertEqual((repo["prs"], repo["posted"], repo["last_posted"]), (2, 3, cli.iso(today)))
         self.assertEqual(doc["by_status"], {"posted": 4, "queued": 1, "skipped": 2})
         self.assertEqual((doc["daily_cap"], doc["schema_version"]), (40, 1))
         self.assertEqual([j["id"] for j in doc["jobs"]], [7, 6])  # the newest two; statistics cover all
-        self.assertEqual([(j["trial"], j["posted_to_pr"]) for j in doc["jobs"]], [(False, False), (True, False)])
+        self.assertEqual([(j["trial"], j["post"]) for j in doc["jobs"]], [(False, False), (True, False)])
 
 
 class StatsCliTests(unittest.TestCase):
@@ -116,7 +126,10 @@ class StatsCliTests(unittest.TestCase):
         for sha in "ab":
             job_id = db.insert_job(conn, repo="o/r", number=7, head_sha=sha * 40, base_ref="main", agent="claude",
                                    model="opus", source="poll", not_before=0, now=NOW)
-            db.update_job(conn, job_id, status="posted", reason="review posted", posted_at=NOW)
+            db.update_job(conn, job_id, status="posted", reason="review posted", posted_at=NOW,
+                          usage_json=json.dumps({"seconds": 0}))
+        db.insert_job(conn, repo="o/r", number=7, head_sha="c" * 40, base_ref="main", agent="codex-terra",
+                      model="", source="poll", not_before=0, now=NOW)
         conn.close()
         env = {"STATE_DIRECTORY": str(tmp / "state"), "LOCAL_AUTOREVIEWER_CONFIG": str(tmp / "config.toml")}
         patcher = mock.patch.dict(os.environ, env)
@@ -135,13 +148,20 @@ class StatsCliTests(unittest.TestCase):
         self.assertEqual((doc["worker_updated"], len(doc["jobs"]), doc["reviewers"][0]["posted"]),
                          ("2027-01-15T08:00:00+00:00", 1, 2))
         text = self.run_cli("stats")
-        self.assertIn("Claude Code [claude]", text)
+        self.assertIn("Claude Code [claude] (default model)\n", text)  # configured, with the CLI's default
+        self.assertIn("Codex terra [codex-terra] (not configured)\n", text)
+        self.assertIn("posted 2 (2 full, 0 follow-ups); today ", text)
+        self.assertIn("; median 0m00s\n", text)
         self.assertIn("o/r: 1 PRs, 2 posted", text)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["stats", "--json", "-n", "-1"]), 2)
+        self.assertIn("--limit must be 0 or more", err.getvalue())
 
     # Bugs caught: 0, False positives: 0
     def test_status_all_lists_every_job(self):
         self.assertEqual(self.run_cli("status", "-n", "1").count("o/r#7"), 1)
-        self.assertEqual(self.run_cli("status", "--all").count("o/r#7"), 2)
+        self.assertEqual(self.run_cli("status", "--all").count("o/r#7"), 3)
 
 
 if __name__ == "__main__":

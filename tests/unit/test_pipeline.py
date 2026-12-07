@@ -406,6 +406,7 @@ class PipelineTests(EnvTestCase):
         self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "queued")
         self.assertEqual(self.job(svc, job_id)["attempts"], 1)
         self.assertIn("boom", self.job(svc, job_id)["error"])
+        self.assertEqual(stats.outcome("queued", self.job(svc, job_id)["reason"]), "retry")
         self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "failed")
 
     def test_bad_structured_output_retries(self):
@@ -846,6 +847,9 @@ class PipelineTests(EnvTestCase):
         self.assertEqual(code, 0)
         self.assertIn("job 1 [claude]: skipped — posting disabled", out.getvalue())
         self.assertIn(f"  review: {pipeline.job_paths(self.state, 1).out}/review.md", out.getvalue())
+        conn = svc.connect()
+        self.assertEqual(stats.outcome("skipped", db.get_job(conn, 1)["reason"]), "not_posted")
+        conn.close()
 
     # Bugs caught: 0, False positives: 1
     def test_long_wait_cancel_keeps_a_status_a_poll_just_set(self):

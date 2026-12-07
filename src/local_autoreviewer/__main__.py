@@ -343,6 +343,9 @@ def _local(text):
 
 
 def cmd_stats(args):
+    if args.limit is not None and args.limit < 0:
+        raise CliError("--limit must be 0 or more")
+    cfg = load_config()
     state = paths.state_dir()
     try:
         worker_updated = json.loads((state / "status.json").read_text()).get("updated")
@@ -350,7 +353,7 @@ def cmd_stats(args):
         worker_updated = None
     conn = db.connect(state / "state.sqlite3")
     try:
-        doc = stats.summary(conn, load_config(), time.time(), version=paths.read_version(),
+        doc = stats.summary(conn, cfg, time.time(), version=paths.read_version(),
                             worker_updated=worker_updated, limit=args.limit)
     finally:
         conn.close()
@@ -364,9 +367,10 @@ def cmd_stats(args):
     print(f"feedback: {doc['feedback']['items']} items on {doc['feedback']['prs']} PRs")
     print(f"\nreviewers (daily cap {doc['daily_cap']}):")
     for r in doc["reviewers"]:
-        model = " ".join(part for part in (r["model"], r["effort"]) if part) or "not configured"
+        model = (" ".join(part for part in (r["model"] or "default model", r["effort"]) if part)
+                 if r["configured"] else "not configured")
         print(f"  {r['label']} [{r['agent']}] ({model})")
-        median = f"{r['median_seconds'] // 60}m{r['median_seconds'] % 60:02d}s" if r["median_seconds"] else "-"
+        median = f"{r['median_seconds'] // 60}m{r['median_seconds'] % 60:02d}s" if r["median_seconds"] is not None else "-"
         print(f"    posted {r['posted']} ({r['full_reviews']} full, {r['follow_ups']} follow-ups); "
               f"today {r['started_today']} started, {r['posted_today']} posted; median {median}")
         limit = f"; last {_local(r['last_limit_skip'])}" if r["last_limit_skip"] else ""
