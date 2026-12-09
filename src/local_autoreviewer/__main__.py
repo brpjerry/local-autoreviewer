@@ -335,11 +335,57 @@ def cmd_status(args):
     return 0
 
 
+def _local_date(text):
+    return datetime.fromisoformat(text).strftime("%b %-d, %Y")
+
+
 def _local(text):
     """An ISO 8601 time from stats as the operator's local date and time."""
     if not text:
         return "never"
     return datetime.fromisoformat(text).astimezone().strftime("%b %-d, %-I:%M %p")
+
+
+def _usd(value, estimated):
+    return f"{'~' if estimated else ''}${value:,.2f}"
+
+
+def _count(n):
+    """A token count, short: 950, 13.9k, 1.65M."""
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.3g}M"
+    return f"{n / 1000:.3g}k" if n >= 1000 else str(n)
+
+
+def _cost_line(cost):
+    """One window's cost: the total and its runs, as in "~$9.40 (12 runs, 1 unpriced)"."""
+    unpriced = f", {cost['unpriced_runs']} unpriced" if cost["unpriced_runs"] else ""
+    return f"{_usd(cost['usd'], cost['estimated'])} ({cost['runs']:,} run{'s' * (cost['runs'] != 1)}{unpriced})"
+
+
+def _per_review(cost):
+    parts = [f"{_usd(cost[key], cost['estimated'])} per {what}"
+             for key, what in (("per_full_review", "full review"), ("per_follow_up", "follow-up"))
+             if cost[key] is not None]
+    return ", ".join(parts) or "no posted review priced"
+
+
+def _model_lines(entry):
+    """A model's lines: its runs and average tokens per run, then its cost per review, all time and in the last
+    30 days when that differs."""
+    every, recent = entry["all_time"], entry["last_30_days"]
+    t, n = every["tokens"], every["token_runs"]
+    line = f"{entry['model'] or 'default model'}: {every['runs']:,} run{'s' * (every['runs'] != 1)}"
+    if n:
+        read = t["input"] + t["cached"]
+        cached = f" ({round(100 * t['cached'] / read)}% cached)" if read else ""
+        line += f", avg {_count(read // n)} in{cached}, {_count(t['output'] // n)} out"
+    if every["runs"] == every["unpriced_runs"]:
+        return [f"{line}; no price"]
+    cost = _per_review(every)
+    if recent["runs"] and recent["runs"] != every["runs"]:
+        cost += f"; last 30 days {_per_review(recent)}"
+    return [line, f"  {cost}"]
 
 
 def cmd_stats(args):
@@ -365,6 +411,9 @@ def cmd_stats(args):
           f"last poll {_local(doc['last_poll'])}; worker updated {_local(doc['worker_updated'])}")
     print(f"jobs: {counts or 'none'}")
     print(f"feedback: {doc['feedback']['items']} items on {doc['feedback']['prs']} PRs")
+    cost = doc["cost"]
+    print(f"cost: {_cost_line(cost['all_time'])} all time, {_cost_line(cost['last_30_days'])} in the last 30 days")
+    print(f"  at API list prices; ~ marks estimates from prices of {_local_date(cost['prices_as_of'])}")
     print(f"\nreviewers (daily cap {doc['daily_cap']}):")
     for r in doc["reviewers"]:
         model = (" ".join(part for part in (r["model"] or "default model", r["effort"]) if part)
@@ -376,6 +425,12 @@ def cmd_stats(args):
         limit = f"; last {_local(r['last_limit_skip'])}" if r["last_limit_skip"] else ""
         print(f"    limit skips {r['limit_skips']}{limit}; handed to fallback {r['handed_to_fallback']}; "
               f"waiting on a limit {r['waiting_on_limit']}")
+        if r["cost"]["all_time"]["runs"]:
+            print(f"    cost {_cost_line(r['cost']['all_time'])} all time, "
+                  f"{_cost_line(r['cost']['last_30_days'])} in the last 30 days")
+            for entry in r["cost"]["by_model"]:
+                for line in _model_lines(entry):
+                    print(f"      {line}")
         if r["findings_per_full_review"]:
             per = ", ".join(f"{n} {key.replace('_', ' ')}" for key, n in r["findings_per_full_review"].items())
             print(f"    per full review: {per}")

@@ -90,6 +90,19 @@ Read on 2026-11-11 with the logins reviews use, as the operator's usage bar read
 | Codex (0.166.0) | `codex app-server --listen stdio://`: `initialize`, then `account/rateLimits/read` (JSON-RPC lines). | `rateLimitsByLimitId.codex` (and `rateLimits`): `primary`/`secondary` `{usedPercent, windowDurationMins, resetsAt (epoch s)}`, `normalModelSlug`, `ordinaryUsageAllowed`. Some plans have only a weekly window (10080 min), as `primary`. |
 | OpenCode (2.2.7) | `opencode api --standalone get /api/experimental/usage/limits` | Without an OpenCode Go sign-in, `{"data": null}`. With one, as the usage bar reads it, `data.go.{rolling,weekly,monthly}` `{percent, limited, status, resetsAt (epoch ms)}` and `data.budgets` `{limitDollars, spentDollars}`; not seen here. |
 
+## Token counts and cost
+
+Each adapter saves its CLI's usage block in `jobs.usage_json`; `costs.tokens()` turns it into input read without the cache, cache reads and output. Checked against the saved usage of real reviews on 2026-12-08:
+
+| CLI | Usage block | How it counts |
+|---|---|---|
+| Claude Code | `usage` and `total_cost_usd` from the result | `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens` are disjoint. `output_tokens_details.thinking_tokens` is within `output_tokens`. `total_cost_usd` is the API price, also on a plan login. |
+| Codex | `usage` of the last `turn.completed` | `input_tokens` includes `cached_input_tokens` (and `cache_write_input_tokens`, always 0 so far). `reasoning_output_tokens` is within `output_tokens`. No cost. |
+| OpenCode | the adapter's sum of every `step_finish` | `reasoning` is apart from `output` (often larger). `cache.read`/`cache.write` are apart from `input`. `cost` is reported, 0 for free models. |
+| Antigravity | `usage` of the JSON envelope | `total_tokens` = `input_tokens` + `output_tokens`; `thinking_tokens` is within `output_tokens`. `cache_read_tokens` is apart from `input_tokens` (often larger). No cost. |
+
+For Codex and Antigravity, `stats` estimates the cost from `costs.PRICES`: the Standard-tier list prices of OpenAI's and Google's pricing pages, read on the date in `PRICES_AS_OF`. OpenAI's long-context price (a request over 272K input tokens) is double; a review's counts add up many requests, so it is not applied. A retried job keeps only its last attempt's usage, and the duplicate check's usage isn't counted.
+
 ## Duplicate check
 
 Before the reviews of a commit are posted as one, the agent whose review finished last runs once more to find the items both reviews share. It is the same invocation as a review, with the same locked flags (and for opencode the same config), in the same checkout and context directory. Only the prompt (`prompts/duplicates.md`, with the items inline) and the output schema (`prompts/duplicates.schema.json`) differ, and the output goes to `out/duplicates/`. The schema follows the same rules as the review schema: every object has `additionalProperties: false` and lists all its properties in `required`, which Codex's `--output-schema` needs.

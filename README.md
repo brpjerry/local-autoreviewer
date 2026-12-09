@@ -106,7 +106,7 @@ To build it yourself from a checkout, see [packaging/arch/README.md](packaging/a
 | Command | What it does |
 | --- | --- |
 | `local-autoreviewer status` | Recent jobs, their state and review links (`--all` for every job, `--json` for scripts) |
-| `local-autoreviewer stats` | Per reviewer: reviews posted, today's against the daily cap, usage-limit skips and hand-offs to the fallback, median review time and findings per review; per repo: PRs, reviews and findings. `--json` adds every job (`-n N` for the newest N), with no agent error or review text, for a status page |
+| `local-autoreviewer stats` | Per reviewer: reviews posted, today's against the daily cap, usage-limit skips and hand-offs to the fallback, median review time, findings per review, and tokens and cost per model (all time and the last 30 days; estimated from list prices where the CLI reports none); per repo: PRs, reviews and findings. `--json` adds every job (`-n N` for the newest N), with no agent error or review text, for a status page |
 | `local-autoreviewer enqueue owner/repo#N [--agent codex-sol] [--force]` | Queue a review; with `--force`, review the same commit again |
 | `local-autoreviewer review owner/repo#N [--post]` | Review now, in the foreground (see below) |
 | `local-autoreviewer resume <job>` | Continue the review's agent session interactively, in its checkout |
