@@ -351,9 +351,10 @@ def _usd(value, estimated):
 
 
 def _count(n):
-    """A token count, short: 950, 13.9k, 1.65M."""
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.3g}M"
+    """A token count, short: 950, 13.9k, 1.65M, 1,250M. Three significant digits; a count that rounds up to 1000k
+    is 1M, and one of 1000M or more is shown whole."""
+    if n >= 999_500:
+        return f"{n / 1_000_000:.3g}M" if n < 999_500_000 else f"{n / 1_000_000:,.0f}M"
     return f"{n / 1000:.3g}k" if n >= 1000 else str(n)
 
 

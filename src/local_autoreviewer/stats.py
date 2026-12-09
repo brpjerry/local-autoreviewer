@@ -53,7 +53,7 @@ def _findings(conn):
 
 
 def _usage(usage_json):
-    """A job's saved usage record: seconds, token counts and cost, each None when unknown."""
+    """A job's saved usage record, as a dict, and its seconds or None."""
     try:
         record = json.loads(usage_json or "{}")
     except ValueError:
@@ -74,7 +74,12 @@ def jobs(conn):
 def _job(row, findings):
     record, seconds = _usage(row["usage_json"])
     kind = agent_type(row["agent"])
+    counts = costs.tokens(kind, record.get("usage"))
     usd, estimated = costs.cost(kind, row["model"], record)
+    if not usd and not any((counts or {}).values()):
+        # No tokens and no cost: the run failed before its first request (OpenCode and Claude Code still save
+        # zeros then), so it counts as no run at all.
+        counts, usd, estimated = None, None, False
     return {
         "id": row["id"], "repo": row["repo"], "number": row["number"], "head_sha": row["head_sha"],
         "base_ref": row["base_ref"], "agent": row["agent"], "model": row["model"], "effort": row["effort"],
@@ -88,7 +93,7 @@ def _job(row, findings):
         "finished_at": iso(row["finished_at"]), "posted_at": iso(row["posted_at"]),
         "not_before": iso(row["not_before"]) if row["status"] in db.ACTIVE else None,
         "seconds": seconds,
-        "tokens": costs.tokens(kind, record.get("usage")),
+        "tokens": counts,
         "cost_usd": round(usd, 4) if usd is not None else None, "cost_estimated": estimated,
         "findings": findings.get(row["id"], dict.fromkeys(FINDING_KEYS, 0)),
     }
