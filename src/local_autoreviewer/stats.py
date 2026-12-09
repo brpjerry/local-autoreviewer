@@ -7,13 +7,15 @@ no agent error text, review text, file path or session ID is included."""
 import json
 import statistics
 
-from . import db, review
+from . import costs, db, review
+from .config import agent_type
 from .pipeline import TOO_LARGE
 from .worker import iso, start_of_local_day
 
 SCHEMA_VERSION = 1
 SEVERITIES = ("blocker", "major", "minor", "nit")
 FINDING_KEYS = (*SEVERITIES, "question", "test_gap")
+COST_WINDOW = 30 * 86400  # the recent window of the cost figures
 
 
 def outcome(status, reason):
@@ -50,19 +52,35 @@ def _findings(conn):
     return counts
 
 
-def _seconds(usage_json):
+def _usage(usage_json):
+    """A job's saved usage record, as a dict, and its seconds or None."""
     try:
-        seconds = json.loads(usage_json or "{}").get("seconds")
-    except (ValueError, AttributeError):
-        return None
-    return seconds if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) else None
+        record = json.loads(usage_json or "{}")
+    except ValueError:
+        record = None
+    if not isinstance(record, dict):
+        record = {}
+    seconds = record.get("seconds")
+    return record, (seconds if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) else None)
 
 
 def jobs(conn):
     """Every job, newest first, in the published shape."""
     findings = _findings(conn)
     rows = conn.execute("SELECT * FROM jobs ORDER BY id DESC")
-    return [{
+    return [_job(row, findings) for row in rows]
+
+
+def _job(row, findings):
+    record, seconds = _usage(row["usage_json"])
+    kind = agent_type(row["agent"])
+    counts = costs.tokens(kind, record.get("usage"))
+    usd, estimated = costs.cost(kind, row["model"], record)
+    if not usd and not any((counts or {}).values()):
+        # No tokens and no cost: the run failed before its first request (OpenCode and Claude Code still save
+        # zeros then), so it counts as no run at all.
+        counts, usd, estimated = None, None, False
+    return {
         "id": row["id"], "repo": row["repo"], "number": row["number"], "head_sha": row["head_sha"],
         "base_ref": row["base_ref"], "agent": row["agent"], "model": row["model"], "effort": row["effort"],
         "source": row["source"], "trial": db.is_trial(row), "post": bool(row["post"]),
@@ -74,9 +92,11 @@ def jobs(conn):
         "created_at": iso(row["created_at"]), "started_at": iso(row["started_at"]),
         "finished_at": iso(row["finished_at"]), "posted_at": iso(row["posted_at"]),
         "not_before": iso(row["not_before"]) if row["status"] in db.ACTIVE else None,
-        "seconds": _seconds(row["usage_json"]),
+        "seconds": seconds,
+        "tokens": counts,
+        "cost_usd": round(usd, 4) if usd is not None else None, "cost_estimated": estimated,
         "findings": findings.get(row["id"], dict.fromkeys(FINDING_KEYS, 0)),
-    } for row in rows]
+    }
 
 
 def _counts(rows, key):
@@ -86,7 +106,45 @@ def _counts(rows, key):
     return dict(sorted(counts.items()))
 
 
-def _reviewers(cfg, all_jobs, day):
+def _ran(row):
+    return row["tokens"] is not None or row["cost_usd"] is not None
+
+
+def _cost(rows):
+    """Tokens and cost of the runs among rows. A run with no figure counts in unpriced_runs; per review means
+    the posted ones, full reviews apart from follow-ups."""
+    ran = [j for j in rows if _ran(j)]
+    priced = [j for j in ran if j["cost_usd"] is not None]
+    posted = [j for j in priced if j["status"] == "posted"]
+    full = [j["cost_usd"] for j in posted if j["kind"] == "full"]
+    follow_ups = [j["cost_usd"] for j in posted if j["kind"] != "full"]
+    counted = [j["tokens"] for j in ran if j["tokens"] is not None]
+    return {
+        "runs": len(ran), "unpriced_runs": len(ran) - len(priced),
+        "usd": round(sum(j["cost_usd"] for j in priced), 2),
+        "estimated": any(j["cost_estimated"] for j in priced),
+        "tokens": {key: sum(t[key] for t in counted) for key in ("input", "cached", "output")},
+        "token_runs": len(counted),
+        "per_full_review": round(statistics.mean(full), 2) if full else None,
+        "per_follow_up": round(statistics.mean(follow_ups), 2) if follow_ups else None,
+    }
+
+
+def _recent(rows, since):
+    return [j for j in rows if (j["started_at"] or j["created_at"] or "") >= since]
+
+
+def _costs(rows, since, *, by_model=False):
+    """The all-time and last-30-days cost of rows, and with by_model the same for each model, newest first."""
+    doc = {"all_time": _cost(rows), "last_30_days": _cost(_recent(rows, since))}
+    if by_model:
+        models = list(dict.fromkeys(j["model"] or "" for j in rows if _ran(j)))  # rows are newest first
+        doc["by_model"] = [{"model": model, **_costs([j for j in rows if (j["model"] or "") == model], since)}
+                           for model in models]
+    return doc
+
+
+def _reviewers(cfg, all_jobs, day, since):
     day = iso(day)  # every time here is UTC ISO 8601 of one format, so strings compare as times do
     # Configured reviewers, then any others that once ran a review that wasn't a trial.
     names = list(cfg.agents) + sorted({j["agent"] for j in all_jobs if not j["trial"]} - set(cfg.agents))
@@ -112,6 +170,7 @@ def _reviewers(cfg, all_jobs, day):
             "waiting_on_limit": sum(1 for j in mine if j["outcome"] == "retry_limit"),
             "handed_to_fallback": sum(1 for j in mine if j["handed_to_fallback"]),
             "median_seconds": round(statistics.median(seconds)) if seconds else None,
+            "cost": _costs(mine, since, by_model=True),
             "findings": _sum_findings(posted),
             "findings_per_full_review": ({k: round(v / len(full), 2) for k, v in _sum_findings(full).items()}
                                          if full else None),
@@ -152,6 +211,8 @@ def summary(conn, cfg, now, *, version, worker_updated=None, limit=None):
     """The whole `stats --json` document: service state, reviewer and repo statistics, and every job (or the
     newest `limit`; the statistics always cover every job)."""
     all_jobs = jobs(conn)
+    mine = [j for j in all_jobs if not j["trial"]]
+    since = iso(now - COST_WINDOW)
     last_poll = db.kv_get(conn, "last_poll")
     feedback = conn.execute("SELECT COUNT(*) AS items, COUNT(DISTINCT repo || '#' || number) AS prs "
                             "FROM feedback").fetchone()
@@ -161,7 +222,8 @@ def summary(conn, cfg, now, *, version, worker_updated=None, limit=None):
         "last_poll": iso(int(last_poll)) if last_poll else None,
         "daily_cap": cfg.service.max_reviews_per_day, "min_limit_left": cfg.service.min_limit_left,
         "by_status": _counts(all_jobs, "status"),
-        "reviewers": _reviewers(cfg, all_jobs, start_of_local_day(now)),
+        "cost": {"prices_as_of": costs.PRICES_AS_OF, **_costs(mine, since)},
+        "reviewers": _reviewers(cfg, all_jobs, start_of_local_day(now), since),
         "repos": _repos(conn, all_jobs),
         "feedback": {"items": feedback["items"], "prs": feedback["prs"]},
         "jobs": all_jobs if limit is None else all_jobs[:limit],
