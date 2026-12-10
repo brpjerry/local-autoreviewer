@@ -89,17 +89,28 @@ def _added_key(repo):
     return f"added:{repo.lower()}"
 
 
+# A config change at most this long before a repo's first poll is taken as the edit that added it. An older
+# one, such as a config kept while the state was started afresh, is not: every PR opened since would count.
+ADDED_LOOKBACK = 15 * 60
+
+
+def _added_time(svc, now):
+    """When a repo polled for the first time now was added: the config file's last change if that was
+    recent, which the edit adding it made, else now."""
+    try:
+        changed = int(Path(svc.config.path).stat().st_mtime)
+    except (OSError, TypeError):  # no config file: a config parsed in memory
+        return now
+    return changed if now - ADDED_LOOKBACK <= changed < now else now
+
+
 def note_added(conn, svc, repo, now):
-    """Record, before its first poll can fail, when the repo was added: the earlier of now and the
-    config file's last change, which the edit adding it made. A baseline then reviews the PRs opened
-    after that, such as one opened while the repo's first polls failed or before the timer fired."""
+    """Record, before its first poll can fail, when the repo was added (_added_time). A baseline then
+    reviews the PRs opened after that, such as one opened while the repo's first polls failed or
+    before the timer fired."""
     if db.kv_get(conn, _bootstrapped_key(repo)) is not None or db.kv_get(conn, _added_key(repo)) is not None:
         return  # checked first so that most polls don't take the write lock
-    added = now
-    try:
-        added = min(now, int(Path(svc.config.path).stat().st_mtime))
-    except (OSError, TypeError):  # no config file: a config parsed in memory
-        pass
+    added = _added_time(svc, now)
     with db.transaction(conn):
         conn.execute("INSERT OR IGNORE INTO kv (key, value) VALUES (?, ?)", (_added_key(repo), str(added)))
 
@@ -126,7 +137,10 @@ def poll_repo(conn, svc, repo_cfg, now, prs, gone):
     bootstrap_key = _bootstrapped_key(repo)
     review_existing = db.kv_get(conn, bootstrap_key) is not None or svc.config.service.bootstrap == "review"
     # The baseline still reviews PRs opened since the repo was added (see note_added).
-    added = None if review_existing else int(db.kv_get(conn, _added_key(repo), now))
+    added = None
+    if not review_existing:  # a dry run records nothing, so a repo it polls first has no time recorded
+        recorded = db.kv_get(conn, _added_key(repo))
+        added = _added_time(svc, now) if recorded is None else int(recorded)
     produced = []
     open_numbers = set()
     baselined = 0
