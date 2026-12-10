@@ -99,7 +99,7 @@ To build it yourself from a checkout, see [packaging/arch/README.md](packaging/a
    ```sh
    systemctl --user enable --now local-autoreviewer-worker.service local-autoreviewer-poll.timer
    ```
-   With `bootstrap = "baseline"`, the PRs a newly added repo already had open are recorded but not reviewed; their next update triggers a review. To review one right away, run `local-autoreviewer enqueue you/repo#12`. A PR opened after the repo was added is reviewed, even when the repo's first polls failed (say, before the repo existed or the token could reach it). The poller takes the time of the config change that added the repo, or of its first poll if that came sooner.
+   With `bootstrap = "baseline"`, the PRs a newly added repo already had open are recorded but not reviewed; their next update triggers a review. To review one right away, run `local-autoreviewer enqueue you/repo#12`. A PR opened after the repo was added is reviewed, even when the repo's first polls failed (say, before the repo existed or the token could reach it). The poller takes the time of the config file's last change if that came within 15 minutes before the repo's first poll, and the time of that first poll otherwise.
 
 ## Daily use
 
