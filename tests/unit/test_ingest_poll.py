@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import dataclasses
 import fcntl
+import os
 import sqlite3
 import threading
 import unittest
 from unittest import mock
 
+from datetime import datetime, timezone
+
 from tests.helpers import OWNER, REPO, EnvTestCase, make_config
 from local_autoreviewer import db, events
+from local_autoreviewer.github import GitHubError
 from local_autoreviewer.triggers import poll as poll_mod
 
 
@@ -233,6 +238,41 @@ class PollTests(EnvTestCase):
         self.github.set_pr(5, "2" * 40)
         results, _ = poll_mod.poll(svc)
         self.assertEqual([(e.number, e.action) for e in results[REPO]], [(5, "synchronize")])
+
+    def iso(self, ts):
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+    # Bugs caught: 0, False positives: 0
+    def test_baseline_reviews_prs_opened_while_the_first_polls_failed(self):
+        # A new repo's polls fail (a 404 until the repo is reachable); a PR opened meanwhile is new, not existing.
+        svc = self.services(make_config(self.tmp, service={"bootstrap": "baseline"}))
+        self.github.set_pr(5, "1" * 40, created=self.iso(self.clock() - 3600))  # open before the repo was added
+        with mock.patch.object(self.github, "list_open_prs", side_effect=GitHubError("HTTP 404: Not Found")):
+            _, failures = poll_mod.poll(svc)
+        self.assertEqual(failures, 1)
+        self.clock.advance(300)
+        self.github.set_pr(6, "2" * 40, created=self.iso(self.clock() - 60))
+        self.github.set_pr(7, "3" * 40)  # the forge didn't say when: treated as existing
+        results, failures = poll_mod.poll(svc)
+        self.assertEqual(failures, 0)
+        self.assertEqual([(e.number, e.action) for e in results[REPO]], [(6, "opened")])
+        self.github.set_pr(5, "4" * 40)
+        results, _ = poll_mod.poll(svc)
+        self.assertEqual([(e.number, e.action) for e in results[REPO]], [(5, "synchronize")])
+
+    # Bugs caught: 0, False positives: 0
+    def test_baseline_cutoff_is_the_config_edit_that_added_the_repo(self):
+        # A PR opened between saving the config that adds the repo and its first poll is reviewed.
+        path = self.tmp / "config.toml"
+        path.write_text("")
+        edited = self.clock() - 90
+        os.utime(path, (edited, edited))
+        svc = self.services(dataclasses.replace(make_config(self.tmp, service={"bootstrap": "baseline"}),
+                                                path=path))
+        self.github.set_pr(5, "1" * 40, created=self.iso(edited - 30))
+        self.github.set_pr(6, "2" * 40, created=self.iso(edited + 30))
+        results, _ = poll_mod.poll(svc)
+        self.assertEqual([(e.number, e.action) for e in results[REPO]], [(6, "opened")])
 
     def test_retarget_triggers_review(self):
         self.github.set_pr(6, "9" * 40)

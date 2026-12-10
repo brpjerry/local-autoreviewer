@@ -4,6 +4,7 @@
 import fcntl
 import logging
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from .. import db, events, feedback
@@ -80,6 +81,37 @@ def fetch_repo(conn, svc, repo):
     return prs, gone
 
 
+def _bootstrapped_key(repo):
+    return f"bootstrapped:{repo.lower()}"
+
+
+def _added_key(repo):
+    return f"added:{repo.lower()}"
+
+
+def note_added(conn, svc, repo, now):
+    """Record, before its first poll can fail, when the repo was added: the earlier of now and the
+    config file's last change, which the edit adding it made. A baseline then reviews the PRs opened
+    after that, such as one opened while the repo's first polls failed or before the timer fired."""
+    if db.kv_get(conn, _bootstrapped_key(repo)) is not None or db.kv_get(conn, _added_key(repo)) is not None:
+        return  # checked first so that most polls don't take the write lock
+    added = now
+    try:
+        added = min(now, int(Path(svc.config.path).stat().st_mtime))
+    except (OSError, TypeError):  # no config file: a config parsed in memory
+        pass
+    with db.transaction(conn):
+        conn.execute("INSERT OR IGNORE INTO kv (key, value) VALUES (?, ?)", (_added_key(repo), str(added)))
+
+
+def _created(pr):
+    """When the PR was opened, as a Unix time; 0 if the forge didn't say."""
+    try:
+        return datetime.fromisoformat(pr.get("createdAt") or "").timestamp()
+    except ValueError:
+        return 0
+
+
 def poll_repo(conn, svc, repo_cfg, now, prs, gone):
     """Apply one repo's fetched state inside the caller's transaction; return the events produced."""
     repo = repo_cfg.name
@@ -91,10 +123,13 @@ def poll_repo(conn, svc, repo_cfg, now, prs, gone):
              pr.get("title") or "", now, now))
     known = {row["number"]: row for row in conn.execute(
         "SELECT number, state, is_draft, head_sha, base_ref, head_changed_at FROM prs WHERE repo=?", (repo,))}
-    bootstrap_key = f"bootstrapped:{repo.lower()}"
+    bootstrap_key = _bootstrapped_key(repo)
     review_existing = db.kv_get(conn, bootstrap_key) is not None or svc.config.service.bootstrap == "review"
+    # The baseline still reviews PRs opened since the repo was added (see note_added).
+    added = None if review_existing else int(db.kv_get(conn, _added_key(repo), now))
     produced = []
     open_numbers = set()
+    baselined = 0
     for pr in prs:
         number = pr["number"]
         open_numbers.add(number)
@@ -111,7 +146,9 @@ def poll_repo(conn, svc, repo_cfg, now, prs, gone):
                    last_seen_at=excluded.last_seen_at, merged=NULL""",
             (repo, number, int(pr["isDraft"]), pr["headRefOid"], pr["baseRefName"], pr_author(pr),
              pr.get("title") or "", pr.get("body") or "", head_changed_at, now))
-        if action and review_existing:
+        if action and not review_existing and _created(pr) < added:
+            baselined += 1
+        elif action:
             produced.append(PrEvent(repo=repo, number=number, action=action, head_sha=pr["headRefOid"],
                                     base_ref=pr["baseRefName"], is_draft=pr["isDraft"], author=pr_author(pr),
                                     source="poll", head_changed_at=head_changed_at, pr_body=pr.get("body") or ""))
@@ -129,7 +166,7 @@ def poll_repo(conn, svc, repo_cfg, now, prs, gone):
                                 source="poll"))
     if not review_existing:
         db.kv_set(conn, bootstrap_key, now)
-        log.info("%s: baseline recorded for %d open PR(s); future updates will be reviewed", repo, len(prs))
+        log.info("%s: baseline recorded for %d open PR(s); future updates will be reviewed", repo, baselined)
     for event in produced:
         events.record(conn, event, now)
         events.ingest(conn, svc.config, event, now=now, token_owner=svc.owner(repo))
@@ -149,6 +186,8 @@ def _poll(svc, dry_run):
         for repo_cfg in svc.config.repos.values():
             now = svc.now()
             try:
+                if not dry_run:
+                    note_added(conn, svc, repo_cfg.name, now)
                 prs, gone = fetch_repo(conn, svc, repo_cfg.name)
                 svc.owner(repo_cfg.name)  # a Forgejo host's is looked up once: not while holding the write lock
                 conn.execute("BEGIN IMMEDIATE")
