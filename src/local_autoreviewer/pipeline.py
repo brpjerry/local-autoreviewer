@@ -634,16 +634,21 @@ def _author_comments(svc, job, pr):
         return []
 
 
-def smart_headroom(svc, repo_cfg, now):
-    """Each reviewer the repo's smart reviewer may choose, with the limits.Headroom its plan leaves; {} without a
-    smart reviewer. Read before the caller takes the database's write lock: a reading can take seconds."""
+def smart_headroom(svc, repo_cfg, now, bodies=None):
+    """The reviewers the repo's smart reviewer ranks for these PR bodies (all of them without bodies), with the
+    limits.Headroom each one's plan leaves; {} without a smart reviewer or a choice between several. Read before
+    the caller takes the database's write lock: a reading can take seconds."""
+    smart = repo_cfg.smart_reviewer
+    if smart is None:
+        return {}
     found = {}
-    for name in repo_cfg.smart_reviewer.agents if repo_cfg.smart_reviewer is not None else ():
+    for name in smart.agents if bodies is None else smart.competing(bodies):
         agent_cfg = svc.config.agents.get(name)
         if agent_cfg is not None:
             agent = make_agent(agent_cfg, svc.state)
             found[name] = limits.headroom(svc.limits(agent, now), agent_cfg.model, now,
-                                          used_up=limits.hit_recently(agent, agent_cfg.model, now))
+                                          used_up=limits.hit_recently(agent, agent_cfg.model, now),
+                                          reserve=svc.config.service.min_limit_left)
     return found
 
 

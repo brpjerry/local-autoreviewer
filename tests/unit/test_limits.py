@@ -216,9 +216,9 @@ class ParserTests(unittest.TestCase):
                           "budgets": [{"ruleID": "r1", "per": "monthly", "limitDollars": 20, "spentDollars": 19},
                                       {"limitDollars": 0, "spentDollars": 1}]}}
         found = opencode_limits(reply)
-        self.assertEqual([(l.name, l.used, l.resets_at) for l in found],
-                         [("Go rolling", 40.0, 1_800_000_000), ("Go weekly", 100.0, 0), ("Go monthly", 100.0, 0),
-                          ("Go monthly budget", 95.0, 0)])
+        self.assertEqual([(l.name, l.used, l.resets_at, l.window) for l in found],
+                         [("Go rolling", 40.0, 1_800_000_000, 0), ("Go weekly", 100.0, 0, limits.WEEK),
+                          ("Go monthly", 100.0, 0, 30 * 86400), ("Go monthly budget", 95.0, 0, 30 * 86400)])
         # The reply is OpenCode Go's usage: it counts for Go models only, not for a free or another provider's.
         for model, low in (("opencode-go/glm-5", True), ("opencode/deepseek-v4.1-flash-free", False),
                            ("anthropic/claude-x", False), ("", False)):
@@ -274,6 +274,11 @@ class HeadroomTests(unittest.TestCase):
         self.assertTrue(limits.headroom([self.weekly(0, 1), self.five_hour(90)], "", NOW).ready)  # 10% will do
         # A limit whose window isn't known gates like a short one: a plan blocked outright.
         self.assertFalse(limits.headroom([self.weekly(0, 1), Limit("plan", 100.0)], "", NOW).ready)
+        # A long limit used up, or under the reserve that would skip the review, gates too.
+        self.assertFalse(limits.headroom([self.weekly(100, 0.1)], "", NOW).ready)
+        self.assertFalse(limits.headroom([self.weekly(95, 0.1)], "", NOW, reserve=10).ready)
+        self.assertTrue(limits.headroom([self.weekly(95, 0.1)], "", NOW).ready)  # 5% for 2.4 hours: spend it
+        self.assertFalse(limits.headroom([self.weekly(0, 1), self.five_hour(85)], "", NOW, reserve=20).ready)
         unknown = limits.headroom(Unavailable("HTTP 429"), "", NOW)
         no_weekly = limits.headroom([self.five_hour(10)], "", NOW)
         used_up = limits.headroom([self.weekly(0, 1)], "", NOW, used_up=True)
@@ -386,7 +391,9 @@ class AgyReaderTests(unittest.TestCase):
             self.assertNotIn("GH_TOKEN", run.call_args.kwargs["env"])  # the agents' environment allowlist
             for result, why in ((mock.Mock(returncode=2, stdout=""), "exited 2"),
                                 (mock.Mock(returncode=0, stdout="Gemini Models\t..."), "isn't JSON"),
-                                (mock.Mock(returncode=0, stdout='{"status": "ERROR"}'), "didn't succeed")):
+                                (mock.Mock(returncode=0, stdout='{"status": "ERROR"}'), "didn't succeed"),
+                                (mock.Mock(returncode=0, stdout='{"status": "SUCCESS", "command": {}}'),
+                                 "no limits")):
                 with self.subTest(why=why), mock.patch("subprocess.run", return_value=result), \
                         self.assertRaisesRegex(Unavailable, why):
                     agy.read_limits()

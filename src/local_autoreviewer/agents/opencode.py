@@ -185,7 +185,8 @@ def opencode_limits(reply):
             resets = int(budget["resetsAt"] / 1000) if number(budget.get("resetsAt")) and budget["resetsAt"] > 0 \
                 else 0
             name = " ".join(filter(None, ("Go", str(budget.get("per") or ""), "budget")))
-            found.append(Limit(name, 100.0 * budget["spentDollars"] / budget["limitDollars"], resets, GO_MODELS))
+            found.append(Limit(name, 100.0 * budget["spentDollars"] / budget["limitDollars"], resets, GO_MODELS,
+                               _GO_WINDOWS.get(str(budget.get("per") or ""), 0)))
     return found
 
 

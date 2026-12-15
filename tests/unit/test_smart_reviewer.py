@@ -126,6 +126,17 @@ class RankedChoiceTests(unittest.TestCase):
         self.assertEqual(self.smart.choose("From: Opus", short)[:2], ("codex", "agy-neon"))
 
 
+    # Bugs caught: 0, False positives: 0
+    def test_only_the_reviewers_of_a_choice_between_several_are_read(self):
+        self.assertEqual(self.smart.competing(["From: Opus"]), ("agy-neon", "codex"))
+        self.assertEqual(self.smart.competing(["From: Opus", "From: Neon"]), ("agy-neon", "codex", "claude"))
+        self.assertEqual(self.smart.competing(["No tag"]), ("codex", "agy-neon", "claude"))
+        self.assertEqual(self.smart.competing([]), ())
+        single = config.parse({"defaults": {"smart_reviewer": SMART_RULES}, "repo": [{"name": REPO}],
+                               "agents": {"agy-neon": {}}}).repo(REPO).smart_reviewer
+        self.assertEqual(single.competing(["From: Opus"]), ())  # one reviewer: nothing to rank
+
+
 class SmartReviewerLifecycleTests(EnvTestCase):
     def make_smart_svc(self, **kwargs):
         further = {"agy-neon": {"model": "gemini-4-neon-high"}, **(kwargs.pop("further", None) or {})}
@@ -155,7 +166,7 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         self.assertEqual(by_pr, {1: ("agy-neon", "codex"), 2: ("claude", "codex"), 3: ("codex", "agy-neon")})
         self.assertEqual(len(self.jobs(svc)), 3)  # single reviewer per PR
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_poll_picks_by_the_plans_limits_and_reads_them_only_for_a_new_head(self):
         svc = self.make_smart_svc(smart_reviewer=RANKED_RULES)
         now, day = self.clock(), 86400
@@ -172,7 +183,7 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         self.github.set_pr(1, "a" * 40, body="From: Claude Opus 5.5\n\nImplements X.")
         poll_mod.poll(svc)
         self.assertEqual([(j["agent"], j["fallback_agent"]) for j in self.jobs(svc)], [("codex", "agy-neon")])
-        self.assertEqual(sorted(set(reads)), sorted({"agy", "claude", codex.limits_key()}))
+        self.assertEqual(sorted(set(reads)), sorted({"agy", codex.limits_key()}))  # not Claude's, for its own PR
 
         reads.clear()
         poll_mod.poll(svc)  # nothing new: no reading
@@ -312,6 +323,24 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         self.assertIn("in the last 10 minutes", self.jobs(svc, "id=?", second["id"])[0]["reason"])
         self.assertEqual(len(self.agent_log("claude")), 1)
         self.assertEqual([j["agent"] for j in self.jobs(svc, "number=?", 2)], ["claude", "codex"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_enqueue_and_review_rank_by_the_plans_limits(self):
+        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES)
+        head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
+        self.github.set_pr(1, head, body="From: Gemini 4 Neon\n\nChange.")
+        now, week = self.clock(), limits.WEEK
+        claude = make_agent(svc.config.agents["claude"], self.state)
+        codex = make_agent(svc.config.agents["codex"], self.state)
+        self.plan_limits[claude.limits_key()] = [Limit("weekly", 90.0, now + 5 * 86400, "", week)]
+        self.plan_limits[codex.limits_key()] = [Limit("weekly", 10.0, now + 5 * 86400, "", week)]
+        with mock.patch.object(cli, "load_config", return_value=svc.config), \
+                mock.patch.object(cli, "build_services", return_value=svc), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.cmd_enqueue(argparse.Namespace(ref=f"{REPO}#1", agent=None, force=False)), 0)
+            self.assertEqual([(j["agent"], j["fallback_agent"]) for j in self.jobs(svc)], [("codex", "claude")])
+            cli.cmd_review(argparse.Namespace(ref=f"{REPO}#1", agent=None, post=False))
+        self.assertEqual((self.jobs(svc)[-1]["agent"], self.jobs(svc)[-1]["source"]), ("codex", db.FOREGROUND))
 
     # Bugs caught: 0, False positives: 0
     def test_enqueue_and_review_use_smart_choice_and_respect_explicit_agent_override(self):

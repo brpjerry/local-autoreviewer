@@ -11,6 +11,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import limits
 from .suggestions import DEFAULT_TEST_PATHS
 
 AGENTS = ("claude", "codex", "opencode", "agy")  # the agent types: each has a fixed adapter in agents/
@@ -96,28 +97,34 @@ class SmartReviewerConfig:
     def agents(self):
         return tuple(dict.fromkeys([*(agent for rule in self.rules for agent in rule.agents), self.fallback]))
 
-    def choose(self, body, headroom=None):
-        """Select (agent, fallback_agent_or_None, reason) from a PR body: the reviewers of the first rule its
-        From: line matches, or every reviewer, ranked by what their plans leave (headroom: agent ->
-        limits.Headroom; one missing is unknown, and among equals the first listed comes first). The runner-up is
-        the fallback; a rule with one reviewer falls back to the fallback."""
+    def _match(self, body):
+        """The reviewers a PR body may go to, best first among equals, and why."""
         sender = extract_from_tag(body)
         lowered = (sender or "").lower()
         rule = next((rule for rule in self.rules if sender is not None
                      and any(pattern.lower() in lowered for pattern in rule.match)), None)
         if rule is not None:
-            candidates, why = rule.agents, f"From: {sender!r}"
-        else:
-            candidates = tuple(dict.fromkeys([self.fallback, *self.agents]))  # all of them; the fallback first
-            why = f"From: {sender!r} unmatched" if sender is not None else "no leading From: tag"
-        headroom = headroom or {}
-        unknown = (1, 0.0)
-        ranked = sorted(candidates, key=lambda agent: headroom[agent].rank() if agent in headroom else unknown)
+            return rule.agents, f"From: {sender!r}"
+        candidates = tuple(dict.fromkeys([self.fallback, *self.agents]))  # all of them; the fallback first
+        return candidates, (f"From: {sender!r} unmatched" if sender is not None else "no leading From: tag")
+
+    def competing(self, bodies):
+        """The reviewers a choice for one of these PR bodies ranks: those of a choice between several."""
+        return tuple(dict.fromkeys(agent for body in bodies for group in (self._match(body)[0],) if len(group) > 1
+                                   for agent in group))
+
+    def choose(self, body, headroom=None):
+        """Select (agent, fallback_agent_or_None, reason) from a PR body: the reviewers of the first rule its
+        From: line matches, or every reviewer, ranked by what their plans leave (headroom: agent ->
+        limits.Headroom; one missing is unknown, and among equals the first listed comes first). The runner-up is
+        the fallback; a rule with one reviewer falls back to the fallback."""
+        candidates, why = self._match(body)
+        headroom, unknown = headroom or {}, limits.Headroom()
+        ranked = sorted(candidates, key=lambda agent: headroom.get(agent, unknown).rank())
         chosen = ranked[0]
         fallback = ranked[1] if len(ranked) > 1 else (self.fallback if self.fallback != chosen else None)
         if len(ranked) > 1:
-            why += " -> " + ", ".join(f"{agent} ({headroom[agent].note if agent in headroom else 'limits unknown'})"
-                                      for agent in ranked)
+            why += " -> " + ", ".join(f"{agent} ({headroom.get(agent, unknown).note})" for agent in ranked)
         return chosen, fallback, f"{why} -> {chosen}" + (f", then {fallback}" if fallback else "")
 
 

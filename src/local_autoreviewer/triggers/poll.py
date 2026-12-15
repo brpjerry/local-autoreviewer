@@ -124,13 +124,12 @@ def _created(pr):
 
 
 def may_queue(conn, repo, prs):
-    """Whether a poll applying prs may queue a review: one of them is new to it, reopened, or has a new head, base
-    or draft state. Cheap, and errs towards yes; it only decides whether a smart reviewer's limits are read."""
+    """The PRs in prs a poll may queue a review for: not drafts, and new to it, reopened, or with a new head, base
+    or draft state. Cheap, and errs towards more; it only decides whose smart-reviewer limits are read."""
     known = {row["number"]: tuple(row) for row in conn.execute(
         "SELECT number, state, is_draft, head_sha, base_ref FROM prs WHERE repo=?", (repo,))}
-    return any(known.get(pr["number"]) != (pr["number"], "open", int(pr["isDraft"]), pr["headRefOid"],
-                                           pr["baseRefName"])
-               for pr in prs if not pr["isDraft"])
+    return [pr for pr in prs if not pr["isDraft"]
+            and known.get(pr["number"]) != (pr["number"], "open", 0, pr["headRefOid"], pr["baseRefName"])]
 
 
 def poll_repo(conn, svc, repo_cfg, now, prs, gone, headroom=None):
@@ -217,8 +216,9 @@ def _poll(svc, dry_run):
                 svc.owner(repo_cfg.name)  # a Forgejo host's is looked up once: not while holding the write lock
                 # Likewise the smart reviewer's limits, only when a review may be queued: the endpoints are rate
                 # limited, and each poll is a new process.
-                headroom = pipeline.smart_headroom(svc, repo_cfg, now) if (
-                    repo_cfg.smart_reviewer is not None and may_queue(conn, repo_cfg.name, prs)) else None
+                pending = may_queue(conn, repo_cfg.name, prs) if repo_cfg.smart_reviewer is not None else []
+                headroom = pipeline.smart_headroom(svc, repo_cfg, now, [pr.get("body") or "" for pr in pending]) \
+                    if pending else None
                 conn.execute("BEGIN IMMEDIATE")
                 produced = poll_repo(conn, svc, repo_cfg, now, prs, gone, headroom)
                 conn.execute("ROLLBACK" if dry_run else "COMMIT")

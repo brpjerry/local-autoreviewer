@@ -140,17 +140,19 @@ class Headroom:
         return (1, 0.0) if self.per_day is None else (0, -self.per_day)
 
 
-def headroom(reading, model, now, *, used_up=False):
+def headroom(reading, model, now, *, used_up=False, reserve=0):
     """How much a reviewer running model may spend. A long limit (over a day: the weekly one) counts by the
     percent left per day until it resets, so one about to reset may be spent faster; the tightest one counts.
-    A short limit, or one whose window isn't known, gates: under SHORT_FLOOR percent left, the reviewer isn't
-    ready. reading: a list of Limit, or Unavailable."""
+    The reviewer isn't ready when a short limit, or one whose window isn't known, has less than SHORT_FLOOR
+    percent left, or any limit is used up or under reserve (min_limit_left, which would skip its review).
+    reading: a list of Limit, or Unavailable."""
     if used_up:
         return Headroom(ready=False, note=f"found a usage limit used up in the last {FRESH // 60} minutes")
     if isinstance(reading, Unavailable):
         return Headroom()
     on_model = [limit for limit in reading if limit.applies_to(model)]
-    gate = next((limit for limit in on_model if limit.window <= DAY and limit.left(now) < SHORT_FLOOR), None)
+    gate = next((limit for limit in on_model if limit.left(now) <= 0 or limit.left(now) < reserve
+                 or (limit.window <= DAY and limit.left(now) < SHORT_FLOOR)), None)
     rates = []
     for limit in on_model:
         if limit.window > DAY:

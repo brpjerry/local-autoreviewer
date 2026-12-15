@@ -198,7 +198,10 @@ class AgyAgent:
             raise Unavailable("agy usage's reply isn't JSON") from None
         if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
             raise Unavailable("agy usage didn't succeed")
-        return agy_limits(reply)
+        found = agy_limits(reply)
+        if not found:
+            raise Unavailable("agy usage reported no limits")
+        return found
 
     def doctor(self):
         env = agent_env()
