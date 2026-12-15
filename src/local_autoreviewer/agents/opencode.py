@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 from .. import review
-from ..limits import Limit, Unavailable, number
+from ..limits import DAY, WEEK, Limit, Unavailable, number
 from ..runner import Invocation
 from .base import AgentResult, agent_env, classify_error, missing_flags, tail
 
@@ -161,6 +161,7 @@ def extract_json(text):
 
 
 GO_MODELS = "opencode-go/"  # the provider of OpenCode Go's models: the usage reply's limits are theirs only
+_GO_WINDOWS = {"rolling": 0, "weekly": WEEK, "monthly": 30 * DAY}  # the rolling one's length isn't documented
 
 
 def opencode_limits(reply):
@@ -175,7 +176,8 @@ def opencode_limits(reply):
         if isinstance(meter, dict) and number(meter.get("percent")):
             limited = meter.get("limited") is True or meter.get("status") == "rate-limited"
             resets = int(meter["resetsAt"] / 1000) if number(meter.get("resetsAt")) and meter["resetsAt"] > 0 else 0
-            found.append(Limit(f"Go {key}", 100.0 if limited else float(meter["percent"]), resets, GO_MODELS))
+            found.append(Limit(f"Go {key}", 100.0 if limited else float(meter["percent"]), resets, GO_MODELS,
+                               _GO_WINDOWS[key]))
     budgets = (data or {}).get("budgets")
     for budget in budgets if isinstance(budgets, list) else ():
         if isinstance(budget, dict) and number(budget.get("limitDollars")) and budget["limitDollars"] > 0 \

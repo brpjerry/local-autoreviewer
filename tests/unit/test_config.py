@@ -171,6 +171,28 @@ class ConfigTests(unittest.TestCase):
         self.assertIsNotNone(cfg2.repo("a/smart").smart_reviewer)
 
     # Bugs caught: 0, False positives: 0
+    def test_smart_reviewer_rules_with_several_reviewers(self):
+        cfg = config.parse({
+            "agents": {"agy-neon": {"model": "gemini-4-neon-high"}},
+            "defaults": {"smart_reviewer": {"fallback": "codex", "rules": [
+                {"match": "opus", "agents": ["agy-neon", "codex"]},
+                {"match": "neon", "agent": "claude"},
+            ]}},
+            "repo": [{"name": "a/b"}],
+        })
+        smart = cfg.repo("a/b").smart_reviewer
+        self.assertEqual([rule.agents for rule in smart.rules], [("agy-neon", "codex"), ("claude",)])
+        self.assertEqual(smart.agents, ("agy-neon", "codex", "claude"))
+        for rule, why in (({"match": "x", "agent": "claude", "agents": ["codex"]}, "either agent or agents"),
+                          ({"match": "x"}, "either agent or agents"),
+                          ({"match": "x", "agents": []}, "at least one"),
+                          ({"match": "x", "agents": ["codex", "codex"]}, "duplicate"),
+                          ({"match": "x", "agents": "codex"}, "list of strings"),
+                          ({"match": "x", "agents": ["codex", "agy-missing"]}, "unknown agent 'agy-missing'")):
+            with self.subTest(rule=rule), self.assertRaisesRegex(config.ConfigError, why):
+                config.parse({"defaults": {"smart_reviewer": {"fallback": "codex", "rules": [rule]}}})
+
+    # Bugs caught: 0, False positives: 0
     def test_smart_reviewer_validation_and_multi_reviewer_incompatibility(self):
         rule = [{"match": "neon", "agent": "claude"}]
         bad = [

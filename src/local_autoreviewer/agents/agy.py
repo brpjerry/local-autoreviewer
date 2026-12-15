@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 from .. import review
-from ..limits import Unavailable
+from ..limits import WEEK, Limit, Unavailable, epoch, number
 from ..runner import Invocation
 from .base import AgentResult, agent_env, classify_error, missing_flags, operator_env, tail
 
@@ -46,6 +46,32 @@ def _parse_models(output):
         if parts:
             models.add(parts[0])
     return models
+
+
+_USAGE_WINDOWS = {"5h": ("5-hour", 5 * 3600), "weekly": ("weekly", WEEK)}
+_GROUP_FILLER = {"and", "model", "models"}
+
+
+def agy_limits(reply):
+    """The limits in an `agy usage --json` reply. Models share them by group ("Gemini Models", "Claude and GPT
+    models"): a group's limits count for a reviewer whose model names one of the group's words."""
+    data = (reply.get("command") or {}).get("data") if isinstance(reply.get("command"), dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    found = []
+    for group in groups if isinstance(groups, list) else ():
+        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+            continue
+        label = str(group.get("name") or "")
+        words = [word for word in label.lower().split() if word not in _GROUP_FILLER] or [""]
+        for bucket in group["buckets"]:
+            if not isinstance(bucket, dict) or not number(bucket.get("remaining_fraction")):
+                continue
+            name, window = _USAGE_WINDOWS.get(bucket.get("window"), (str(bucket.get("window") or "plan"), 0))
+            used = 100.0 * (1 - min(1.0, max(0.0, bucket["remaining_fraction"])))
+            for word in words:
+                found.append(Limit(f"{name} ({label})" if label else name, used, epoch(bucket.get("reset_time")),
+                                   word, window))
+    return found
 
 
 class AgyAgent:
@@ -158,7 +184,21 @@ class AgyAgent:
         return "agy"
 
     def read_limits(self):
-        raise Unavailable("agy does not report plan usage limits")
+        """The account's quota, as `agy usage` shows it (1.5.30+); it starts no session."""
+        try:
+            proc = subprocess.run([self.cfg.command, "usage", "--json"], capture_output=True, text=True, timeout=60,
+                                  env=agent_env(), stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Unavailable(f"agy usage failed: {type(exc).__name__}") from None
+        if proc.returncode != 0:
+            raise Unavailable(f"agy usage exited {proc.returncode} (agy 1.5.30 or later reports usage)")
+        try:
+            reply = json.loads(proc.stdout)
+        except ValueError:
+            raise Unavailable("agy usage's reply isn't JSON") from None
+        if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
+            raise Unavailable("agy usage didn't succeed")
+        return agy_limits(reply)
 
     def doctor(self):
         env = agent_env()

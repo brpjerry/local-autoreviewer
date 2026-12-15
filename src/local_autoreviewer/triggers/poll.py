@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .. import db, events, feedback
+from .. import db, events, feedback, pipeline
 from ..events import PrEvent
 from ..github import GitHubError, pr_author
 
@@ -123,8 +123,19 @@ def _created(pr):
         return 0
 
 
-def poll_repo(conn, svc, repo_cfg, now, prs, gone):
-    """Apply one repo's fetched state inside the caller's transaction; return the events produced."""
+def may_queue(conn, repo, prs):
+    """Whether a poll applying prs may queue a review: one of them is new to it, reopened, or has a new head, base
+    or draft state. Cheap, and errs towards yes; it only decides whether a smart reviewer's limits are read."""
+    known = {row["number"]: tuple(row) for row in conn.execute(
+        "SELECT number, state, is_draft, head_sha, base_ref FROM prs WHERE repo=?", (repo,))}
+    return any(known.get(pr["number"]) != (pr["number"], "open", int(pr["isDraft"]), pr["headRefOid"],
+                                           pr["baseRefName"])
+               for pr in prs if not pr["isDraft"])
+
+
+def poll_repo(conn, svc, repo_cfg, now, prs, gone, headroom=None):
+    """Apply one repo's fetched state inside the caller's transaction; return the events produced. headroom: what
+    each smart reviewer's plan leaves, read before the transaction (pipeline.smart_headroom)."""
     repo = repo_cfg.name
     for number, pr in gone.items():  # a closed PR seen for the first time: record it as open, then close it
         conn.execute(
@@ -183,7 +194,7 @@ def poll_repo(conn, svc, repo_cfg, now, prs, gone):
         log.info("%s: baseline recorded for %d open PR(s); future updates will be reviewed", repo, baselined)
     for event in produced:
         events.record(conn, event, now)
-        events.ingest(conn, svc.config, event, now=now, token_owner=svc.owner(repo))
+        events.ingest(conn, svc.config, event, now=now, token_owner=svc.owner(repo), headroom=headroom)
     return produced
 
 
@@ -204,8 +215,12 @@ def _poll(svc, dry_run):
                     note_added(conn, svc, repo_cfg.name, now)
                 prs, gone = fetch_repo(conn, svc, repo_cfg.name)
                 svc.owner(repo_cfg.name)  # a Forgejo host's is looked up once: not while holding the write lock
+                # Likewise the smart reviewer's limits, only when a review may be queued: the endpoints are rate
+                # limited, and each poll is a new process.
+                headroom = pipeline.smart_headroom(svc, repo_cfg, now) if (
+                    repo_cfg.smart_reviewer is not None and may_queue(conn, repo_cfg.name, prs)) else None
                 conn.execute("BEGIN IMMEDIATE")
-                produced = poll_repo(conn, svc, repo_cfg, now, prs, gone)
+                produced = poll_repo(conn, svc, repo_cfg, now, prs, gone, headroom)
                 conn.execute("ROLLBACK" if dry_run else "COMMIT")
                 results[repo_cfg.name] = produced
             except Exception as exc:

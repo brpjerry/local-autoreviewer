@@ -491,6 +491,7 @@ def _cancel_foreground(conn, svc, job, reason, *, only_if=("queued", "running"))
     marks = ",".join("?" * len(only_if))
     owner = None  # looked up before taking the write lock: a Forgejo host's may need a request
     repo_cfg = svc.config.repo(job["repo"])
+    headroom = smart_headroom(svc, repo_cfg, svc.now()) if job["post"] and repo_cfg is not None else {}
     if job["post"] and repo_cfg is not None and TOKEN_OWNER in repo_cfg.authors:
         try:
             owner = svc.owner(job["repo"])
@@ -504,7 +505,8 @@ def _cancel_foreground(conn, svc, job, reason, *, only_if=("queued", "running"))
             f"UPDATE jobs SET status='cancelled', reason=?, finished_at=? WHERE id=? AND status IN ({marks})",
             (reason[:1000], svc.now(), job["id"], *only_if)).rowcount
         if cancelled and job["post"]:
-            events.requeue_for_service(conn, svc.config, job, now=svc.now(), token_owner=owner)
+            events.requeue_for_service(conn, svc.config, job, now=svc.now(), token_owner=owner,
+                                       headroom=headroom)
         if cancelled:
             _settle_round(conn, svc, job["id"], "cancelled", reason, {})
     if cancelled:
@@ -630,6 +632,19 @@ def _author_comments(svc, job, pr):
     except (GitHubError, ValueError, KeyError, TypeError, AttributeError) as exc:  # unexpected JSON too, as collect
         log.warning("job %s: cannot read the author's comments (%s); the follow-up goes without them", job["id"], exc)
         return []
+
+
+def smart_headroom(svc, repo_cfg, now):
+    """Each reviewer the repo's smart reviewer may choose, with the limits.Headroom its plan leaves; {} without a
+    smart reviewer. Read before the caller takes the database's write lock: a reading can take seconds."""
+    found = {}
+    for name in repo_cfg.smart_reviewer.agents if repo_cfg.smart_reviewer is not None else ():
+        agent_cfg = svc.config.agents.get(name)
+        if agent_cfg is not None:
+            agent = make_agent(agent_cfg, svc.state)
+            found[name] = limits.headroom(svc.limits(agent, now), agent_cfg.model, now,
+                                          used_up=limits.hit_recently(agent, agent_cfg.model, now))
+    return found
 
 
 def _check_limits(svc, job, agent):

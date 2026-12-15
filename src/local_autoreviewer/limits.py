@@ -28,6 +28,7 @@ class Limit:
     used: float  # percent of the limit used
     resets_at: int = 0  # epoch seconds; 0 if not known
     model: str = ""  # set for a limit on some models only (part of their name, such as a provider prefix)
+    window: int = 0  # its length in seconds (5 hours, a week); 0 if not known
 
     def left(self, now):
         """Percent left: all of it once the window has reset."""
@@ -117,3 +118,47 @@ def low(limits, model, reserve, now):
     if reserve <= 0 or isinstance(limits, Unavailable):
         return None
     return next((limit for limit in limits if limit.applies_to(model) and limit.left(now) < reserve), None)
+
+
+DAY = 86400
+WEEK = 7 * DAY
+SHORT_FLOOR = 10  # percent of each short limit (the 5-hour one) a smart choice needs left
+
+
+@dataclass(frozen=True)
+class Headroom:
+    """What a reviewer's plan leaves for a smart choice (see headroom)."""
+    per_day: float = None  # percent of its long limits left per day until they reset; None if not known
+    ready: bool = True  # its short limits leave at least SHORT_FLOOR percent, and none was found used up
+    note: str = "limits unknown"
+
+    def rank(self):
+        """Sorts the best first: ready with the most per day, then ready but not known, then not ready (again with
+        the most per day first)."""
+        if not self.ready:
+            return (2, -(self.per_day or 0.0))
+        return (1, 0.0) if self.per_day is None else (0, -self.per_day)
+
+
+def headroom(reading, model, now, *, used_up=False):
+    """How much a reviewer running model may spend. A long limit (over a day: the weekly one) counts by the
+    percent left per day until it resets, so one about to reset may be spent faster; the tightest one counts.
+    A short limit, or one whose window isn't known, gates: under SHORT_FLOOR percent left, the reviewer isn't
+    ready. reading: a list of Limit, or Unavailable."""
+    if used_up:
+        return Headroom(ready=False, note=f"found a usage limit used up in the last {FRESH // 60} minutes")
+    if isinstance(reading, Unavailable):
+        return Headroom()
+    on_model = [limit for limit in reading if limit.applies_to(model)]
+    gate = next((limit for limit in on_model if limit.window <= DAY and limit.left(now) < SHORT_FLOOR), None)
+    rates = []
+    for limit in on_model:
+        if limit.window > DAY:
+            days = (limit.resets_at - now) / DAY if limit.resets_at > now else limit.window / DAY
+            rates.append((limit.left(now) / max(days, 1 / 24), days, limit))
+    tightest = min(rates, key=lambda rate: rate[0], default=None)
+    note = (f"{tightest[2].name} {tightest[2].left(now):.0f}% left for {tightest[1]:.1f}d: "
+            f"{tightest[0]:.0f}%/day" if tightest else "no weekly limit known")
+    if gate is not None:
+        return Headroom(None if tightest is None else tightest[0], False, f"{describe(gate, now)}; {note}")
+    return Headroom(None if tightest is None else tightest[0], True, note)

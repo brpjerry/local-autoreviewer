@@ -202,7 +202,8 @@ def cmd_review(args):
             if explicit_agents is not None:
                 plan = [(agent, None) for agent in explicit_agents]
             elif repo_cfg.smart_reviewer is not None:
-                chosen, fallback, why = repo_cfg.smart_reviewer.choose(pr.get("body") or "")
+                chosen, fallback, why = repo_cfg.smart_reviewer.choose(
+                    pr.get("body") or "", pipeline.smart_headroom(svc, repo_cfg, svc.now()))
                 log.info("%s#%s: smart reviewer (%s)", repo_cfg.name, number, why)
                 plan = [(chosen, fallback)]
             else:
@@ -288,6 +289,7 @@ def cmd_enqueue(args):
         if pr["state"] != "OPEN":
             raise CliError(f"{repo}#{number} is {pr['state'].lower()}")
         owner = svc.owner(repo_cfg.name)
+        headroom = pipeline.smart_headroom(svc, repo_cfg, svc.now()) if agents is None else None
         event = events.PrEvent(repo=repo_cfg.name, number=number, action="opened", head_sha=pr["headRefOid"],
                                base_ref=pr["baseRefName"], is_draft=pr["isDraft"],
                                author=(pr.get("author") or {}).get("login", ""), source="manual",
@@ -297,7 +299,7 @@ def cmd_enqueue(args):
         try:
             with db.transaction(conn):
                 events.record(conn, event, svc.now())
-                created = events.ingest(conn, cfg, event, now=svc.now(), token_owner=owner)
+                created = events.ingest(conn, cfg, event, now=svc.now(), token_owner=owner, headroom=headroom)
         finally:
             conn.close()
     if created:

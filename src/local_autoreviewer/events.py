@@ -59,7 +59,7 @@ def stop_jobs(conn, repo, number, status, reason, *, agent=None, keep=None):
     return stopped
 
 
-def requeue_for_service(conn, cfg, job, *, now, token_owner):
+def requeue_for_service(conn, cfg, job, *, now, token_owner, headroom=None):
     """Queue the review the poller would have queued for a cancelled `review --post` job's head:
     while that job was active it counted as the head's review, so a poll that saw the head skipped
     it. Only when a poll has recorded a review event for the head (a baselined PR has none), only
@@ -80,7 +80,7 @@ def requeue_for_service(conn, cfg, job, *, now, token_owner):
             "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head_sha=? AND base_ref=? AND id!=?"
             f" AND NOT {db.TRIAL_SQL} AND handed_to_fallback=0 AND status NOT IN ('cancelled', 'superseded')",
             (job["repo"], job["number"], job["head_sha"], job["base_ref"], job["id"], db.FOREGROUND)).fetchone()
-        agent, fallback, _why = repo_cfg.smart_reviewer.choose(row["body"] or "")
+        agent, fallback, _why = repo_cfg.smart_reviewer.choose(row["body"] or "", headroom)
     else:
         if job["agent"] not in repo_cfg.agents:
             return None
@@ -110,8 +110,9 @@ def requeue_for_service(conn, cfg, job, *, now, token_owner):
     return job_id
 
 
-def ingest(conn, cfg, event, *, now, token_owner):
-    """Apply policy to one event inside the caller's transaction. Returns new job ids."""
+def ingest(conn, cfg, event, *, now, token_owner, headroom=None):
+    """Apply policy to one event inside the caller's transaction. Returns new job ids. headroom: what each smart
+    reviewer's plan leaves (pipeline.smart_headroom), read before the transaction."""
     repo_cfg = cfg.repo(event.repo)
     if repo_cfg is None:
         log.debug("ignoring %s#%s: repo not configured", event.repo, event.number)
@@ -138,7 +139,7 @@ def ingest(conn, cfg, event, *, now, token_owner):
 
     smart = event.agents is None and repo_cfg.smart_reviewer is not None
     if smart:
-        chosen, fallback, why = repo_cfg.smart_reviewer.choose(event.pr_body)
+        chosen, fallback, why = repo_cfg.smart_reviewer.choose(event.pr_body, headroom)
         log.info("%s#%s: smart reviewer (%s)", repo, event.number, why)
         agents = (chosen,)
     else:
