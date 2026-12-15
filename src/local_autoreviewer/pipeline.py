@@ -491,6 +491,7 @@ def _cancel_foreground(conn, svc, job, reason, *, only_if=("queued", "running"))
     marks = ",".join("?" * len(only_if))
     owner = None  # looked up before taking the write lock: a Forgejo host's may need a request
     repo_cfg = svc.config.repo(job["repo"])
+    headroom = smart_headroom(svc, repo_cfg, svc.now()) if job["post"] and repo_cfg is not None else {}
     if job["post"] and repo_cfg is not None and TOKEN_OWNER in repo_cfg.authors:
         try:
             owner = svc.owner(job["repo"])
@@ -504,7 +505,8 @@ def _cancel_foreground(conn, svc, job, reason, *, only_if=("queued", "running"))
             f"UPDATE jobs SET status='cancelled', reason=?, finished_at=? WHERE id=? AND status IN ({marks})",
             (reason[:1000], svc.now(), job["id"], *only_if)).rowcount
         if cancelled and job["post"]:
-            events.requeue_for_service(conn, svc.config, job, now=svc.now(), token_owner=owner)
+            events.requeue_for_service(conn, svc.config, job, now=svc.now(), token_owner=owner,
+                                       headroom=headroom)
         if cancelled:
             _settle_round(conn, svc, job["id"], "cancelled", reason, {})
     if cancelled:
@@ -630,6 +632,24 @@ def _author_comments(svc, job, pr):
     except (GitHubError, ValueError, KeyError, TypeError, AttributeError) as exc:  # unexpected JSON too, as collect
         log.warning("job %s: cannot read the author's comments (%s); the follow-up goes without them", job["id"], exc)
         return []
+
+
+def smart_headroom(svc, repo_cfg, now, bodies=None):
+    """The reviewers the repo's smart reviewer ranks for these PR bodies (all of them without bodies), with the
+    limits.Headroom each one's plan leaves; {} without a smart reviewer or a choice between several. Read before
+    the caller takes the database's write lock: a reading can take seconds."""
+    smart = repo_cfg.smart_reviewer
+    if smart is None:
+        return {}
+    found = {}
+    for name in smart.agents if bodies is None else smart.competing(bodies):
+        agent_cfg = svc.config.agents.get(name)
+        if agent_cfg is not None:
+            agent = make_agent(agent_cfg, svc.state)
+            found[name] = limits.headroom(svc.limits(agent, now), agent_cfg.model, now,
+                                          used_up=limits.hit_recently(agent, agent_cfg.model, now),
+                                          reserve=svc.config.service.min_limit_left)
+    return found
 
 
 def _check_limits(svc, job, agent):

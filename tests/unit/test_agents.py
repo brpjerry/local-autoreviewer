@@ -498,7 +498,7 @@ class ParseTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("lacks --standalone, --agent, --session", message)
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_agy_parse_ask_doctor_and_limits(self):
         import json
         from local_autoreviewer import limits
@@ -583,8 +583,8 @@ class ParseTests(unittest.TestCase):
             ok, msg = agy.doctor()
             self.assertFalse(ok)
             self.assertIn("lacks -p", msg)
-        with self.assertRaises(limits.Unavailable):
-            agy.read_limits()
+        with mock.patch("subprocess.run", side_effect=runner("", rc=2)), self.assertRaises(limits.Unavailable):
+            agy.read_limits()  # an agy too old for `usage`
 
     def test_classify(self):
         self.assertEqual(classify_error("You've hit your usage limit"), "rate_limit")

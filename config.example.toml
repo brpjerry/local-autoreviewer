@@ -59,15 +59,16 @@ mode = "shell"             # "inline": no shell tool; the diff and changed files
 
 # Smart reviewer choice (single-reviewer mode; not compatible with setting `agents` in the same table):
 # Reads the first non-empty line of the PR body for `From: <model/agent>` (case-insensitive, e.g. `**From:** Neon`)
-# and picks the first matching rule's agent, falling back to `fallback` when absent, unmatched, or skipped due to
-# plan usage limits (`min_limit_left`). May be set under [defaults.smart_reviewer] and/or per [[repo]] as
-# [repo.smart_reviewer].
+# and takes the first matching rule's reviewers; a PR without the tag, or unmatched, may go to any reviewer named.
+# Of several, it picks the one with the most weekly limit left per day until it resets, among those with 10% of
+# their 5-hour limit left; the runner-up (for a rule with one `agent`: `fallback`) takes over a review skipped
+# for plan usage limits. May be set under [defaults.smart_reviewer] and/or per [[repo]] as [repo.smart_reviewer].
 # [defaults.smart_reviewer]
 # fallback = "codex"
 # rules = [
-#   { match = ["claude", "opus"], agent = "agy" },
-#   { match = ["gemini", "neon"], agent = "claude" },
-#   { match = ["codex", "gpt"], agent = "claude" },
+#   { match = ["claude", "opus"], agents = ["agy", "codex"] },
+#   { match = ["gemini", "neon"], agents = ["claude", "codex"] },
+#   { match = ["codex", "gpt"], agents = ["claude", "agy"] },
 # ]
 
 [[repo]]

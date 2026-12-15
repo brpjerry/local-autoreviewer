@@ -69,7 +69,7 @@ Verified on 2026-11-30 against **agy 1.5.20** with `gemini-4-hydrogen-low` and a
 | Reads outside the checkout | **Allowed.** Like Codex, `agy`'s file-reading tool can read outside the worktree (a canary outside the checkout was readable). Reviews are scanned for credentials before posting. |
 | Repo `GEMINI.md`, `AGENTS.md`, `.agents/` | `GEMINI.md` and `AGENTS.md` were auto-loaded when present in the repo. This is why `gitops.strip_agent_files` deletes `GEMINI.md`, `AGENTS.md`, `.agents/`, `.agent/`, `_agents/`, and `_agent/` from every checkout. `.agents/hooks.json` did not fire. |
 | Resume & ask | `--resume <conversation_id>` resumes interactively; `--resume <conversation_id> ... --output-format text -p=<question>` answers a follow-up question in context. |
-| Plan usage limits | No non-interactive usage-limits CLI endpoint; `read_limits()` returns `Unavailable`, while runtime quota errors still feed `limits.note_used_up` (and smart-reviewer fallback). |
+| Plan usage limits | Since **agy 1.5.30**, `agy usage --json` (see [Plan usage limits](#plan-usage-limits)). Older versions have no such command: `read_limits()` returns `Unavailable`, while runtime quota errors still feed `limits.note_used_up` (and smart-reviewer fallback). |
 
 ## systemd: `systemd-run --user --scope`
 
@@ -88,6 +88,7 @@ Read on 2026-11-11 with the logins reviews use, as the operator's usage bar read
 | --- | --- | --- |
 | Claude | `GET https://api.anthropic.com/api/oauth/usage`, `Authorization: Bearer <claudeAiOauth.accessToken>` from `~/.claude/.credentials.json`, `anthropic-beta: oauth-2025-04-20`. Not a public API: it is what `/usage` shows. Rate limited (`429` with `Retry-After`). | A `limits` list: `{kind: session \| weekly_all \| weekly_scoped, percent, resets_at (ISO 8601), scope: null or {model: {display_name}}}`, and the same windows as `five_hour`/`seven_day` `{utilization, resets_at}`. Seen: a session, a weekly and a one-model weekly limit. |
 | Codex (0.166.0) | `codex app-server --listen stdio://`: `initialize`, then `account/rateLimits/read` (JSON-RPC lines). | `rateLimitsByLimitId.codex` (and `rateLimits`): `primary`/`secondary` `{usedPercent, windowDurationMins, resetsAt (epoch s)}`, `normalModelSlug`, `ordinaryUsageAllowed`. Some plans have only a weekly window (10080 min), as `primary`. |
+| Antigravity (1.5.30, read 2026-12-15) | `agy usage --json`, in the agents' allowlisted environment. Starts no session and runs no model (`duration_seconds` 0). | The JSON envelope (`status` `SUCCESS`) with `command.data.groups`: `{name, description, buckets}`. A group's models share its limits: "Gemini Models" (Gemini 4 Neon, Carbon, Hydrogen, the orchestrators) and "Claude and GPT models". Each bucket is `{id, name, window: "weekly" \| "5h", remaining_fraction (0-1), reset_time (ISO 8601, absent while unused)}`. The adapter counts a group's limits for a model whose ID contains one of the group name's words (`gemini`; `claude`, `gpt`). |
 | OpenCode (2.2.7) | `opencode api --standalone get /api/experimental/usage/limits` | Without an OpenCode Go sign-in, `{"data": null}`. With one, as the usage bar reads it, `data.go.{rolling,weekly,monthly}` `{percent, limited, status, resetsAt (epoch ms)}` and `data.budgets` `{limitDollars, spentDollars}`; not seen here. |
 
 ## Token counts and cost

@@ -68,7 +68,7 @@ def codex_limits(reply):
                 minutes = int(window["windowDurationMins"]) if number(window.get("windowDurationMins")) else 0
                 name = _window_name(minutes) + (f" ({model})" if model else "")
                 resets = int(window["resetsAt"]) if number(window.get("resetsAt")) else 0
-                found.append(Limit(name, float(window["usedPercent"]), resets, model))
+                found.append(Limit(name, float(window["usedPercent"]), resets, model, minutes * 60))
     if reply.get("ordinaryUsageAllowed") is False:  # blocked, whatever the windows say
         found.append(Limit("plan", 100.0))
     return found

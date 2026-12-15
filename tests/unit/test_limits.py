@@ -15,6 +15,7 @@ from unittest import mock
 from tests.helpers import agent_command  # noqa: F401  (puts src/ on sys.path)
 from local_autoreviewer import config, limits
 from local_autoreviewer.agents import make_agent
+from local_autoreviewer.agents.agy import agy_limits
 from local_autoreviewer.agents.claude import claude_limits
 from local_autoreviewer.agents.codex import codex_limits
 from local_autoreviewer.agents.opencode import opencode_limits
@@ -36,6 +37,20 @@ CLAUDE_USAGE = {
          "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}},
     ],
 }
+# Shaped like a real `agy usage --json` reply (agy 1.5.30, 2026-12-15), with made-up figures.
+AGY_USAGE = {"conversation_id": "", "status": "SUCCESS", "response": "...", "command": {"name": "usage", "data": {
+    "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+    "groups": [
+        {"name": "Gemini Models", "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+         "buckets": [{"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                      "remaining_fraction": 0.75, "reset_time": "2027-01-18T01:00:00Z"},
+                     {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                      "remaining_fraction": 0.5, "reset_time": "2027-01-15T10:20:00Z"}]},
+        {"name": "Claude and GPT models", "description": "Models within this group: Claude Opus 5.5",
+         "buckets": [{"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                      "remaining_fraction": 1},
+                     {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1}]},
+    ]}}}
 # Shaped like a real account/rateLimits/read reply (codex-cli 0.166.0), with made-up figures.
 CODEX_REPLY = {
     "ordinaryUsageAllowed": True,
@@ -160,6 +175,38 @@ class ParserTests(unittest.TestCase):
         renamed = {"rateLimits": {"limitId": "pro"}, "rateLimitsByLimitId": {"pro": {"primary": {"usedPercent": 30}}}}
         self.assertEqual([l.used for l in codex_limits(renamed)], [30.0])
 
+    # Bugs caught: 0, False positives: 0
+    def test_agy(self):
+        found = agy_limits(AGY_USAGE)
+        self.assertEqual([(l.name, l.used, l.model, l.window) for l in found],
+                         [("weekly (Gemini Models)", 25.0, "gemini", limits.WEEK),
+                          ("5-hour (Gemini Models)", 50.0, "gemini", 5 * 3600),
+                          ("weekly (Claude and GPT models)", 0.0, "claude", limits.WEEK),
+                          ("weekly (Claude and GPT models)", 0.0, "gpt", limits.WEEK),
+                          ("5-hour (Claude and GPT models)", 0.0, "claude", 5 * 3600),
+                          ("5-hour (Claude and GPT models)", 0.0, "gpt", 5 * 3600)])
+        self.assertEqual(found[0].resets_at, limits.epoch("2027-01-18T01:00:00Z"))
+        self.assertEqual(found[2].resets_at, 0)  # none given
+        # A group's limits count for its own models only.
+        self.assertEqual([l.name for l in found if l.applies_to("gemini-4-neon-high")],
+                         ["weekly (Gemini Models)", "5-hour (Gemini Models)"])
+        for reply in ({}, {"command": None}, {"command": {"data": {"groups": "x"}}},
+                      {"command": {"data": {"groups": [{"name": "G", "buckets": [{"window": "5h"}]}]}}}):
+            with self.subTest(reply=reply):
+                self.assertEqual(agy_limits(reply), [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_windows(self):
+        """A smart choice tells the 5-hour limits from the weekly ones by their windows."""
+        self.assertEqual([l.window for l in claude_limits(CLAUDE_USAGE)], [5 * 3600, limits.WEEK, limits.WEEK])
+        older = {key: CLAUDE_USAGE[key] for key in ("five_hour", "seven_day")}
+        self.assertEqual([l.window for l in claude_limits(older)], [5 * 3600, limits.WEEK])
+        reply = json.loads(json.dumps(CODEX_REPLY))
+        reply["rateLimitsByLimitId"]["codex"]["secondary"] = {"usedPercent": 40, "windowDurationMins": 300}
+        self.assertEqual([l.window for l in codex_limits(reply)], [limits.WEEK, 5 * 3600])
+        self.assertEqual([l.window for l in codex_limits({"rateLimits": {"primary": {"usedPercent": 1}},
+                                                          "ordinaryUsageAllowed": False})], [0, 0])
+
     def test_opencode(self):
         self.assertEqual(opencode_limits({"location": {}, "data": None}), [])  # free models: none reported
         # As the operator's usage bar reads an OpenCode Go reply (epoch milliseconds).
@@ -169,14 +216,78 @@ class ParserTests(unittest.TestCase):
                           "budgets": [{"ruleID": "r1", "per": "monthly", "limitDollars": 20, "spentDollars": 19},
                                       {"limitDollars": 0, "spentDollars": 1}]}}
         found = opencode_limits(reply)
-        self.assertEqual([(l.name, l.used, l.resets_at) for l in found],
-                         [("Go rolling", 40.0, 1_800_000_000), ("Go weekly", 100.0, 0), ("Go monthly", 100.0, 0),
-                          ("Go monthly budget", 95.0, 0)])
+        self.assertEqual([(l.name, l.used, l.resets_at, l.window) for l in found],
+                         [("Go rolling", 40.0, 1_800_000_000, 0), ("Go weekly", 100.0, 0, limits.WEEK),
+                          ("Go monthly", 100.0, 0, 30 * 86400), ("Go monthly budget", 95.0, 0, 30 * 86400)])
         # The reply is OpenCode Go's usage: it counts for Go models only, not for a free or another provider's.
         for model, low in (("opencode-go/glm-5", True), ("opencode/deepseek-v4.1-flash-free", False),
                            ("anthropic/claude-x", False), ("", False)):
             with self.subTest(model=model):
                 self.assertEqual(limits.low(found, model, 10, NOW) is not None, low)
+
+
+class HeadroomTests(unittest.TestCase):
+    """What a smart choice ranks reviewers by: weekly percent left per day until it resets, gated by 5 hours."""
+    DAY = 86400
+
+    def weekly(self, used, days, model=""):
+        return Limit("weekly", used, NOW + int(days * self.DAY), model, limits.WEEK)
+
+    def five_hour(self, used, model=""):
+        return Limit("5-hour", used, NOW + 3600, model, 5 * 3600)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_limit_about_to_reset_may_be_spent_faster(self):
+        # 50% left resetting tomorrow beats 55% left resetting in 5 days.
+        gpt = limits.headroom([self.weekly(50, 1), self.five_hour(20)], "gpt-6.3-astra", NOW)
+        gemini = limits.headroom([self.weekly(45, 5)], "gemini-4-neon-high", NOW)
+        self.assertAlmostEqual(gpt.per_day, 50.0)
+        self.assertAlmostEqual(gemini.per_day, 11.0)
+        self.assertLess(gpt.rank(), gemini.rank())
+        self.assertIn("50%/day", gpt.note)
+        # With equal resets, more left wins.
+        self.assertLess(limits.headroom([self.weekly(40, 3)], "", NOW).rank(),
+                        limits.headroom([self.weekly(50, 3)], "", NOW).rank())
+
+    # Bugs caught: 0, False positives: 0
+    def test_the_tightest_long_limit_on_the_model_counts(self):
+        reading = [self.weekly(10, 5), self.weekly(80, 4, model="fable"),  # another model's: ignored
+                   Limit("monthly", 70, NOW + 20 * self.DAY, "", 30 * self.DAY), self.five_hour(50)]
+        self.assertAlmostEqual(limits.headroom(reading, "opus", NOW).per_day, 1.5)  # 30% over 20 days
+        self.assertAlmostEqual(limits.headroom(reading, "fable", NOW).per_day, 1.5)
+        self.assertAlmostEqual(limits.headroom([self.weekly(10, 1), self.weekly(80, 4, model="fable")],
+                                               "fable", NOW).per_day, 5.0)
+        # A window that has reset is all there for its whole length; one resetting in seconds isn't infinite.
+        self.assertAlmostEqual(limits.headroom([Limit("weekly", 90, NOW - 1, "", limits.WEEK)], "", NOW).per_day,
+                               100 / 7)
+        self.assertAlmostEqual(limits.headroom([Limit("weekly", 90, NOW + 1, "", limits.WEEK)], "", NOW).per_day,
+                               10 * 24)
+        # No reset time: the whole window is ahead.
+        self.assertAlmostEqual(limits.headroom([Limit("weekly", 30, 0, "", limits.WEEK)], "", NOW).per_day, 10.0)
+
+    # Bugs caught: 0, False positives: 0
+    def test_short_limits_gate_and_unknowns_rank_between(self):
+        lots = [self.weekly(0, 1), self.five_hour(95)]  # the most weekly room, but 5% of its 5 hours
+        gated = limits.headroom(lots, "", NOW)
+        self.assertFalse(gated.ready)
+        self.assertIn("5-hour limit 5% left", gated.note)
+        self.assertTrue(limits.headroom([self.weekly(0, 1), self.five_hour(90)], "", NOW).ready)  # 10% will do
+        # A limit whose window isn't known gates like a short one: a plan blocked outright.
+        self.assertFalse(limits.headroom([self.weekly(0, 1), Limit("plan", 100.0)], "", NOW).ready)
+        # A long limit used up, or under the reserve that would skip the review, gates too.
+        self.assertFalse(limits.headroom([self.weekly(100, 0.1)], "", NOW).ready)
+        self.assertFalse(limits.headroom([self.weekly(95, 0.1)], "", NOW, reserve=10).ready)
+        self.assertTrue(limits.headroom([self.weekly(95, 0.1)], "", NOW).ready)  # 5% for 2.4 hours: spend it
+        self.assertFalse(limits.headroom([self.weekly(0, 1), self.five_hour(85)], "", NOW, reserve=20).ready)
+        unknown = limits.headroom(Unavailable("HTTP 429"), "", NOW)
+        no_weekly = limits.headroom([self.five_hour(10)], "", NOW)
+        used_up = limits.headroom([self.weekly(0, 1)], "", NOW, used_up=True)
+        self.assertFalse(used_up.ready)
+        poor = limits.headroom([self.weekly(99, 6)], "", NOW)
+        ranked = sorted([gated, unknown, used_up, poor, no_weekly], key=lambda h: h.rank())
+        self.assertEqual(ranked[0], poor)  # known beats unknown, however little
+        self.assertEqual(set(ranked[1:3]), {unknown, no_weekly})
+        self.assertEqual(set(ranked[3:]), {gated, used_up})
 
 
 class ReaderTests(unittest.TestCase):
@@ -264,6 +375,31 @@ class ReaderTests(unittest.TestCase):
         with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1, stdout="")), \
                 self.assertRaisesRegex(Unavailable, "exited 1"):
             opencode.read_limits()
+
+
+class AgyReaderTests(unittest.TestCase):
+    # Bugs caught: 0, False positives: 0
+    def test_agy_asks_its_usage_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config.parse({"agents": {"agy": {}}})
+            agy = make_agent(cfg.agents["agy"], Path(tmp))
+            reply = json.dumps(AGY_USAGE)
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=reply)) as run, \
+                    mock.patch.dict(os.environ, {"GH_TOKEN": "gh-secret"}):
+                self.assertEqual(len(agy.read_limits()), 6)
+            self.assertEqual(run.call_args.args[0], ["agy", "usage", "--json"])
+            self.assertNotIn("GH_TOKEN", run.call_args.kwargs["env"])  # the agents' environment allowlist
+            for result, why in ((mock.Mock(returncode=2, stdout=""), "exited 2"),
+                                (mock.Mock(returncode=0, stdout="Gemini Models\t..."), "isn't JSON"),
+                                (mock.Mock(returncode=0, stdout='{"status": "ERROR"}'), "didn't succeed"),
+                                (mock.Mock(returncode=0, stdout='{"status": "SUCCESS", "command": {}}'),
+                                 "no limits")):
+                with self.subTest(why=why), mock.patch("subprocess.run", return_value=result), \
+                        self.assertRaisesRegex(Unavailable, why):
+                    agy.read_limits()
+            with mock.patch("subprocess.run", side_effect=FileNotFoundError("agy")), \
+                    self.assertRaisesRegex(Unavailable, "FileNotFoundError"):
+                agy.read_limits()
 
 
 class ConfigTests(unittest.TestCase):

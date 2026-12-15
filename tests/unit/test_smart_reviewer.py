@@ -7,7 +7,7 @@ from unittest import mock
 
 from tests.helpers import OWNER, REPO, EnvTestCase, make_config
 from local_autoreviewer import __main__ as cli
-from local_autoreviewer import config, db, events, pipeline
+from local_autoreviewer import config, db, events, limits, pipeline
 from local_autoreviewer.agents import make_agent
 from local_autoreviewer.limits import Limit
 from local_autoreviewer.triggers import poll as poll_mod
@@ -44,7 +44,7 @@ class FromTagExtractionTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(config.extract_from_tag(body), expected)
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_choose_reviewer_matching_precedence_and_fallback(self):
         cfg = config.parse({
             "agents": {"agy-neon": {"model": "gemini-4-neon-high"}},
@@ -55,9 +55,10 @@ class FromTagExtractionTests(unittest.TestCase):
         self.assertEqual(smart.choose("From: Claude Opus 5.5\nBody")[:2], ("agy-neon", "codex"))
         self.assertEqual(smart.choose("**From:** Gemini 4 Neon (High)\nBody")[:2], ("claude", "codex"))
         self.assertEqual(smart.choose("From: Codex\nBody")[:2], ("claude", "codex"))
-        self.assertEqual(smart.choose("From: Llama 4\nBody")[:2], ("codex", None))
-        self.assertEqual(smart.choose("Human-written PR\nFrom: Neon")[:2], ("codex", None))
-        self.assertEqual(smart.choose("")[:2], ("codex", None))
+        # No rule matches: every reviewer competes; with no limits known, the fallback first.
+        self.assertEqual(smart.choose("From: Llama 4\nBody")[:2], ("codex", "agy-neon"))
+        self.assertEqual(smart.choose("Human-written PR\nFrom: Neon")[:2], ("codex", "agy-neon"))
+        self.assertEqual(smart.choose("")[:2], ("codex", "agy-neon"))
 
         # A rule that routes directly to the fallback agent does not set a self-fallback.
         same_cfg = config.parse({
@@ -77,11 +78,71 @@ class FromTagExtractionTests(unittest.TestCase):
         self.assertEqual(overlap_cfg.repo(REPO).smart_reviewer.choose("From: Claude Opus 5.5")[:2], ("agy", "codex"))
 
 
+RANKED_RULES = {
+    "fallback": "codex",
+    "rules": [
+        {"match": ["claude", "opus"], "agents": ["agy-neon", "codex"]},
+        {"match": ["gemini", "neon"], "agents": ["claude", "codex"]},
+        {"match": ["codex", "gpt"], "agents": ["claude", "agy-neon"]},
+    ],
+}
+
+
+class RankedChoiceTests(unittest.TestCase):
+    def setUp(self):
+        self.smart = config.parse({
+            "agents": {"agy-neon": {"model": "gemini-4-neon-high"}},
+            "defaults": {"smart_reviewer": RANKED_RULES},
+            "repo": [{"name": REPO}],
+        }).repo(REPO).smart_reviewer
+
+    # Bugs caught: 0, False positives: 0
+    def test_the_reviewer_with_the_most_weekly_room_per_day_wins(self):
+        room = {"agy-neon": limits.Headroom(11.0, True, "agy room"), "codex": limits.Headroom(50.0, True, "codex room"),
+                "claude": limits.Headroom(30.0, True, "claude room")}
+        agent, fallback, why = self.smart.choose("From: Claude Opus 5.5", room)
+        self.assertEqual((agent, fallback), ("codex", "agy-neon"))  # never claude for Claude's own PR
+        self.assertIn("codex (codex room), agy-neon (agy room) -> codex, then agy-neon", why)
+        self.assertEqual(self.smart.choose("From: Gemini 4 Neon", room)[:2], ("codex", "claude"))
+        self.assertEqual(self.smart.choose("From: GPT-6.3", room)[:2], ("claude", "agy-neon"))
+        # Untagged: every reviewer competes.
+        self.assertEqual(self.smart.choose("No tag", room)[:2], ("codex", "claude"))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_short_limit_or_an_unknown_reading_moves_a_reviewer_down(self):
+        room = {"agy-neon": limits.Headroom(11.0, True), "codex": limits.Headroom(50.0, False, "5-hour 3% left")}
+        self.assertEqual(self.smart.choose("From: Opus", room)[:2], ("agy-neon", "codex"))
+        # A reviewer whose limits aren't known (missing, or unreadable) comes after one whose are.
+        self.assertEqual(self.smart.choose("From: Opus", {"codex": limits.Headroom(0.5, True)})[:2],
+                         ("codex", "agy-neon"))
+        self.assertEqual(self.smart.choose("From: Opus", {"codex": limits.Headroom(), "agy-neon":
+                                                          limits.Headroom(0.5, True)})[:2], ("agy-neon", "codex"))
+        # Nothing known: the rule's order, then the fallback first for an untagged PR.
+        self.assertEqual(self.smart.choose("From: GPT")[:2], ("claude", "agy-neon"))
+        self.assertEqual(self.smart.choose("")[:2], ("codex", "agy-neon"))
+        # When every reviewer is short, the one with the most weekly room still runs (and a used-up limit then
+        # hands off or waits, as before).
+        short = {"agy-neon": limits.Headroom(5.0, False), "codex": limits.Headroom(20.0, False)}
+        self.assertEqual(self.smart.choose("From: Opus", short)[:2], ("codex", "agy-neon"))
+
+
+    # Bugs caught: 0, False positives: 0
+    def test_only_the_reviewers_of_a_choice_between_several_are_read(self):
+        self.assertEqual(self.smart.competing(["From: Opus"]), ("agy-neon", "codex"))
+        self.assertEqual(self.smart.competing(["From: Opus", "From: Neon"]), ("agy-neon", "codex", "claude"))
+        self.assertEqual(self.smart.competing(["No tag"]), ("codex", "agy-neon", "claude"))
+        self.assertEqual(self.smart.competing([]), ())
+        single = config.parse({"defaults": {"smart_reviewer": SMART_RULES}, "repo": [{"name": REPO}],
+                               "agents": {"agy-neon": {}}}).repo(REPO).smart_reviewer
+        self.assertEqual(single.competing(["From: Opus"]), ())  # one reviewer: nothing to rank
+
+
 class SmartReviewerLifecycleTests(EnvTestCase):
     def make_smart_svc(self, **kwargs):
         further = {"agy-neon": {"model": "gemini-4-neon-high"}, **(kwargs.pop("further", None) or {})}
         service = {"settle": "0s", "bootstrap": "review", **(kwargs.pop("service", None) or {})}
-        cfg = make_config(self.tmp, smart_reviewer=SMART_RULES, further=further, service=service, **kwargs)
+        rules = kwargs.pop("smart_reviewer", SMART_RULES)
+        cfg = make_config(self.tmp, smart_reviewer=rules, further=further, service=service, **kwargs)
         return self.services(cfg)
 
     def jobs(self, svc, *where):
@@ -92,7 +153,7 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         finally:
             conn.close()
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_poll_routes_each_pr_to_a_single_different_reviewer(self):
         svc = self.make_smart_svc()
         self.github.set_pr(1, "a" * 40, body="From: Claude Opus 5.5\n\nImplements X.")
@@ -102,8 +163,39 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         self.assertEqual(failures, 0)
         self.assertEqual(len(results[REPO]), 3)
         by_pr = {j["number"]: (j["agent"], j["fallback_agent"]) for j in self.jobs(svc)}
-        self.assertEqual(by_pr, {1: ("agy-neon", "codex"), 2: ("claude", "codex"), 3: ("codex", None)})
+        self.assertEqual(by_pr, {1: ("agy-neon", "codex"), 2: ("claude", "codex"), 3: ("codex", "agy-neon")})
         self.assertEqual(len(self.jobs(svc)), 3)  # single reviewer per PR
+
+    # Bugs caught: 0, False positives: 1
+    def test_poll_picks_by_the_plans_limits_and_reads_them_only_for_a_new_head(self):
+        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES)
+        now, day = self.clock(), 86400
+        week, five = limits.WEEK, 5 * 3600
+        codex = make_agent(svc.config.agents["codex"], self.state)
+        agy = make_agent(svc.config.agents["agy-neon"], self.state)
+        # Codex: half its week left, resetting tomorrow. Gemini: 55% left, but for five more days.
+        self.plan_limits[codex.limits_key()] = [Limit("weekly", 50.0, now + day, "", week),
+                                                Limit("5-hour", 20.0, now + 3600, "", five)]
+        self.plan_limits[agy.limits_key()] = [Limit("weekly (Gemini Models)", 45.0, now + 5 * day, "gemini", week)]
+        reads = []
+        read = svc.limits
+        svc.limits = lambda agent, at: reads.append(agent.limits_key()) or read(agent, at)
+        self.github.set_pr(1, "a" * 40, body="From: Claude Opus 5.5\n\nImplements X.")
+        poll_mod.poll(svc)
+        self.assertEqual([(j["agent"], j["fallback_agent"]) for j in self.jobs(svc)], [("codex", "agy-neon")])
+        self.assertEqual(sorted(set(reads)), sorted({"agy", codex.limits_key()}))  # not Claude's, for its own PR
+
+        reads.clear()
+        poll_mod.poll(svc)  # nothing new: no reading
+        self.assertEqual(reads, [])
+
+        # Codex's 5-hour limit runs low: the next head goes to Gemini, however much week codex has.
+        self.plan_limits[codex.limits_key()][1] = Limit("5-hour", 95.0, now + 3600, "", five)
+        self.github.set_pr(1, "b" * 40, body="From: Claude Opus 5.5\n\nImplements X.")
+        poll_mod.poll(svc)
+        self.assertEqual([(j["agent"], j["head_sha"][:1], j["status"]) for j in self.jobs(svc)],
+                         [("codex", "a", "superseded"), ("agy-neon", "b", "queued")])
+        self.assertEqual(self.jobs(svc)[1]["fallback_agent"], "codex")
 
     # Bugs caught: 0, False positives: 0
     def test_body_edit_before_push_supersedes_previous_different_agent(self):
@@ -231,6 +323,24 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         self.assertIn("in the last 10 minutes", self.jobs(svc, "id=?", second["id"])[0]["reason"])
         self.assertEqual(len(self.agent_log("claude")), 1)
         self.assertEqual([j["agent"] for j in self.jobs(svc, "number=?", 2)], ["claude", "codex"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_enqueue_and_review_rank_by_the_plans_limits(self):
+        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES)
+        head = self.remote.open_pr(1, {"src/calc.py": "def divide(a, b):\n    return a / b\n# v2\n"})
+        self.github.set_pr(1, head, body="From: Gemini 4 Neon\n\nChange.")
+        now, week = self.clock(), limits.WEEK
+        claude = make_agent(svc.config.agents["claude"], self.state)
+        codex = make_agent(svc.config.agents["codex"], self.state)
+        self.plan_limits[claude.limits_key()] = [Limit("weekly", 90.0, now + 5 * 86400, "", week)]
+        self.plan_limits[codex.limits_key()] = [Limit("weekly", 10.0, now + 5 * 86400, "", week)]
+        with mock.patch.object(cli, "load_config", return_value=svc.config), \
+                mock.patch.object(cli, "build_services", return_value=svc), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.cmd_enqueue(argparse.Namespace(ref=f"{REPO}#1", agent=None, force=False)), 0)
+            self.assertEqual([(j["agent"], j["fallback_agent"]) for j in self.jobs(svc)], [("codex", "claude")])
+            cli.cmd_review(argparse.Namespace(ref=f"{REPO}#1", agent=None, post=False))
+        self.assertEqual((self.jobs(svc)[-1]["agent"], self.jobs(svc)[-1]["source"]), ("codex", db.FOREGROUND))
 
     # Bugs caught: 0, False positives: 0
     def test_enqueue_and_review_use_smart_choice_and_respect_explicit_agent_override(self):

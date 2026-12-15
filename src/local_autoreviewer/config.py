@@ -11,6 +11,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import limits
 from .suggestions import DEFAULT_TEST_PATHS
 
 AGENTS = ("claude", "codex", "opencode", "agy")  # the agent types: each has a fixed adapter in agents/
@@ -84,7 +85,7 @@ def extract_from_tag(body):
 @dataclass(frozen=True)
 class ReviewerRule:
     match: tuple  # non-empty strings matched case-insensitively as substrings of the From: value
-    agent: str
+    agents: tuple  # the reviewers to choose from, best first among equals
 
 
 @dataclass(frozen=True)
@@ -94,19 +95,37 @@ class SmartReviewerConfig:
 
     @property
     def agents(self):
-        return tuple(dict.fromkeys([*(r.agent for r in self.rules), self.fallback]))
+        return tuple(dict.fromkeys([*(agent for rule in self.rules for agent in rule.agents), self.fallback]))
 
-    def choose(self, body):
-        """Select (agent, fallback_agent_or_None, reason) from a PR body."""
+    def _match(self, body):
+        """The reviewers a PR body may go to, best first among equals, and why."""
         sender = extract_from_tag(body)
-        if sender is not None:
-            lowered = sender.lower()
-            for rule in self.rules:
-                if any(pattern.lower() in lowered for pattern in rule.match):
-                    fallback = self.fallback if rule.agent != self.fallback else None
-                    return rule.agent, fallback, f"From: {sender!r} -> {rule.agent}"
-            return self.fallback, None, f"From: {sender!r} unmatched -> fallback {self.fallback}"
-        return self.fallback, None, f"no leading From: tag -> fallback {self.fallback}"
+        lowered = (sender or "").lower()
+        rule = next((rule for rule in self.rules if sender is not None
+                     and any(pattern.lower() in lowered for pattern in rule.match)), None)
+        if rule is not None:
+            return rule.agents, f"From: {sender!r}"
+        candidates = tuple(dict.fromkeys([self.fallback, *self.agents]))  # all of them; the fallback first
+        return candidates, (f"From: {sender!r} unmatched" if sender is not None else "no leading From: tag")
+
+    def competing(self, bodies):
+        """The reviewers a choice for one of these PR bodies ranks: those of a choice between several."""
+        return tuple(dict.fromkeys(agent for body in bodies for group in (self._match(body)[0],) if len(group) > 1
+                                   for agent in group))
+
+    def choose(self, body, headroom=None):
+        """Select (agent, fallback_agent_or_None, reason) from a PR body: the reviewers of the first rule its
+        From: line matches, or every reviewer, ranked by what their plans leave (headroom: agent ->
+        limits.Headroom; one missing is unknown, and among equals the first listed comes first). The runner-up is
+        the fallback; a rule with one reviewer falls back to the fallback."""
+        candidates, why = self._match(body)
+        headroom, unknown = headroom or {}, limits.Headroom()
+        ranked = sorted(candidates, key=lambda agent: headroom.get(agent, unknown).rank())
+        chosen = ranked[0]
+        fallback = ranked[1] if len(ranked) > 1 else (self.fallback if self.fallback != chosen else None)
+        if len(ranked) > 1:
+            why += " -> " + ", ".join(f"{agent} ({headroom.get(agent, unknown).note})" for agent in ranked)
+        return chosen, fallback, f"{why} -> {chosen}" + (f", then {fallback}" if fallback else "")
 
 
 @dataclass(frozen=True)
@@ -225,11 +244,11 @@ def _parse_smart_reviewer(table, where, agents_defined):
         item_where = f"{where}.rules[{index}]"
         if not isinstance(item, dict):
             raise ConfigError(f"{item_where}: expected a table")
-        _check_keys(item, {"match", "agent"}, item_where)
+        _check_keys(item, {"match", "agent", "agents"}, item_where)
         if "match" not in item:
             raise ConfigError(f"{item_where}: missing match")
-        if "agent" not in item:
-            raise ConfigError(f"{item_where}: missing agent")
+        if ("agent" in item) == ("agents" in item):
+            raise ConfigError(f"{item_where}: set either agent or agents")
         raw_match = item["match"]
         if isinstance(raw_match, str):
             patterns = (raw_match.strip(),)
@@ -239,8 +258,17 @@ def _parse_smart_reviewer(table, where, agents_defined):
             raise ConfigError(f"{item_where}.match: expected a string or list of strings")
         if not patterns or any(not p for p in patterns):
             raise ConfigError(f"{item_where}.match: expected non-empty pattern(s)")
-        agent = _check_agent_name(item["agent"], f"{item_where}.agent", agents_defined)
-        rules.append(ReviewerRule(match=patterns, agent=agent))
+        if "agent" in item:
+            agents = (_check_agent_name(item["agent"], f"{item_where}.agent", agents_defined),)
+        else:
+            agents = _str_list(item["agents"], f"{item_where}.agents")
+            if not agents:
+                raise ConfigError(f"{item_where}.agents: expected at least one agent")
+            if len(set(agents)) != len(agents):
+                raise ConfigError(f"{item_where}.agents: duplicate agent")
+            for agent in agents:
+                _check_agent_name(agent, f"{item_where}.agents", agents_defined)
+        rules.append(ReviewerRule(match=patterns, agents=agents))
     return SmartReviewerConfig(rules=tuple(rules), fallback=fallback)
 
 

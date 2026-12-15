@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 from .. import review
-from ..limits import Limit, Unavailable, epoch, number
+from ..limits import WEEK, Limit, Unavailable, epoch, number
 from ..runner import Invocation
 from .base import AgentResult, agent_env, classify_error, missing_flags, operator_env, tail
 
@@ -30,6 +30,7 @@ QUIET_ENV = {
 # The endpoint behind Claude Code's /usage: the plan's 5-hour and weekly windows, and weekly limits on one model.
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 _WINDOW_NAMES = {"session": "5-hour", "weekly_all": "weekly", "five_hour": "5-hour", "seven_day": "weekly"}
+_WINDOWS = {"session": 5 * 3600, "five_hour": 5 * 3600, "weekly_all": WEEK, "weekly_scoped": WEEK, "seven_day": WEEK}
 
 
 def claude_limits(usage):
@@ -43,13 +44,14 @@ def claude_limits(usage):
         model = str(on_model.get("display_name") or "")
         name = _WINDOW_NAMES.get(item.get("kind"), str(item.get("group") or item.get("kind") or "plan"))
         found.append(Limit(f"{name} ({model})" if model else name, float(item["percent"]),
-                           epoch(item.get("resets_at")), model))
+                           epoch(item.get("resets_at")), model, _WINDOWS.get(item.get("kind"), 0)))
     if found:
         return found
     for key in ("five_hour", "seven_day"):
         raw = usage.get(key)
         if isinstance(raw, dict) and number(raw.get("utilization")):
-            found.append(Limit(_WINDOW_NAMES[key], float(raw["utilization"]), epoch(raw.get("resets_at"))))
+            found.append(Limit(_WINDOW_NAMES[key], float(raw["utilization"]), epoch(raw.get("resets_at")),
+                               window=_WINDOWS[key]))
     return found
 
 
