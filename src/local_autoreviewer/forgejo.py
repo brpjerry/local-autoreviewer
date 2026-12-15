@@ -48,7 +48,7 @@ def _pr(pr):
             "baseRefName": pr["base"]["ref"], "baseRefOid": pr["base"].get("sha") or "",
             "isDraft": bool(pr.get("draft")), "author": {"login": (pr.get("user") or {}).get("login") or ""},
             "title": pr.get("title") or "", "body": pr.get("body") or "", "url": pr.get("html_url") or "",
-            "updatedAt": pr.get("updated_at") or ""}
+            "updatedAt": pr.get("updated_at") or "", "createdAt": pr.get("created_at") or ""}
 
 
 def _comment(comment):

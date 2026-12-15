@@ -10,7 +10,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-PR_LIST_FIELDS = "number,headRefOid,baseRefName,baseRefOid,isDraft,author,title,updatedAt"
+PR_LIST_FIELDS = "number,headRefOid,baseRefName,baseRefOid,isDraft,author,title,updatedAt,createdAt"
 PR_VIEW_FIELDS = "number,state,headRefOid,baseRefName,baseRefOid,isDraft,author,title,body,url"
 MARKER_PREFIX = "<!-- local-autoreviewer "
 

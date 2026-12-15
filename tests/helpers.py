@@ -136,11 +136,12 @@ class FakeGitHub:
         return {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/")}
 
     def set_pr(self, number, head, *, repo=REPO, state="OPEN", draft=False, author=OWNER, base="main",
-               title="Add feature", body="Please review."):
+               title="Add feature", body="Please review.", created=""):
+        """created: when it was opened, as the forge's ISO time ("" if unknown, as before it was listed)."""
         self.prs[(repo, number)] = {
             "number": number, "state": state, "headRefOid": head, "baseRefName": base, "baseRefOid": "",
             "isDraft": draft, "author": {"login": author}, "title": title, "body": body,
-            "url": f"https://github.com/{repo}/pull/{number}", "updatedAt": "",
+            "url": f"https://github.com/{repo}/pull/{number}", "updatedAt": "", "createdAt": created,
         }
 
     def viewer_login(self):

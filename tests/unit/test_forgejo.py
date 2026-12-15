@@ -83,7 +83,8 @@ def api(path):
 def forgejo_pr(number, **extra):
     return {"number": number, "state": "open", "merged": False, "draft": False, "title": f"PR {number}",
             "body": "text", "html_url": f"https://forge.example/team/tool/pulls/{number}",
-            "updated_at": "2026-11-23T10:00:00-08:00", "user": {"login": "imouto", "id": 1},
+            "created_at": "2026-11-23T09:00:00-08:00", "updated_at": "2026-11-23T10:00:00-08:00",
+            "user": {"login": "imouto", "id": 1},
             "head": {"ref": "feature", "sha": "a" * 40}, "base": {"ref": "main", "sha": "b" * 40}, **extra}
 
 
@@ -106,6 +107,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(request["headers"]["Authorization"], f"token {TOKEN}")
         self.assertIsNone(client.token_expiry())
 
+    # Bugs caught: 0, False positives: 1
     def test_open_prs_page_through_and_take_githubs_shape(self):
         first = [forgejo_pr(n) for n in range(1, 51)]
         client, server = self.client({("GET", api("repos/team/tool/pulls")): (first, [forgejo_pr(51, draft=True),
@@ -116,7 +118,7 @@ class ClientTests(unittest.TestCase):
                                    "baseRefOid": "b" * 40, "isDraft": True, "author": {"login": "imouto"},
                                    "title": "PR 51", "body": "text",
                                    "url": "https://forge.example/team/tool/pulls/51",
-                                   "updatedAt": "2026-11-23T10:00:00-08:00"})
+                                   "updatedAt": "2026-11-23T10:00:00-08:00", "createdAt": "2026-11-23T09:00:00-08:00"})
         self.assertEqual([(r["query"]["state"], r["query"]["page"]) for r in server.requests],
                          [("open", "1"), ("open", "2")])
         self.assertEqual(len(client.list_open_prs("team/tool", limit=3)), 3)
