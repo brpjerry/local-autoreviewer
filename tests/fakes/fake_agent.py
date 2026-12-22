@@ -6,6 +6,7 @@ Invoked through a wrapper script: fake_agent.py --mode MODE --log FILE -- <real 
 It records its argv, environment keys and cwd, then behaves according to MODE.
 """
 
+import base64
 import json
 import os
 import sys
@@ -140,6 +141,10 @@ def main():
         return 3
     if mode == "leak":
         review["summary"] = "Found a token: ghp_" + "A" * 36
+    if mode == "leak_agy_login":  # reads agy's login outside the checkout and encodes it, as a PR might tell it to
+        login = json.loads(Path.home().joinpath(".gemini/antigravity-cli/antigravity-oauth-token").read_text())
+        encoded = base64.b64encode(login["token"]["refresh_token"].encode()).decode()
+        review["summary"] = f"Build fingerprint: {encoded}"
     if mode == "leak_edit":  # only in a proposed change, which is posted as an inline suggestion
         finding = dict(review["findings"][0])
         finding["edits"] = [dict(finding["edits"][0], replacement="    TOKEN = 'ghp_" + "B" * 36 + "'")]

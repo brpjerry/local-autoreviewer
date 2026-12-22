@@ -50,8 +50,11 @@ def parse_ref(ref):
 
 
 def auth_files(state):
+    """The JSON files the agents keep their logins in. Antigravity's exists only where agy has no system keyring to
+    use, which its reviewer couldn't read anyway: it has no shell."""
     home = Path.home()
-    return [home / ".claude/.credentials.json", home / ".codex/auth.json", Path(state) / "codex-home/auth.json"]
+    return [home / ".claude/.credentials.json", home / ".codex/auth.json", Path(state) / "codex-home/auth.json",
+            home / ".gemini/antigravity-cli/antigravity-oauth-token"]
 
 
 def auth_databases(state):

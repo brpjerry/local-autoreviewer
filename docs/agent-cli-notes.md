@@ -60,7 +60,8 @@ Verified on 2026-11-30 against **agy 1.5.20** with `gemini-4-hydrogen-low` and a
 
 | Check | Result |
 | --- | --- |
-| Auth | Uses the existing OAuth login under `~/.gemini/antigravity-cli` (like Claude uses `~/.claude`). |
+| Auth | Uses the existing OAuth login (like Claude uses `~/.claude`). |
+| Where the login is kept | Checked on 2026-12-21 against **agy 1.6.1**: in the system keyring (Secret Service) if there is one, else in `~/.gemini/antigravity-cli/antigravity-oauth-token`; its log says which ("falling back to file"). An SSH session always uses the file. The file has mode 0600 and holds JSON despite its name: `{"token": {"access_token", "token_type", "refresh_token", "expiry", "expires_in"}, "auth_method", "id_token_email"}`. The credential scan reads both tokens from it (`auth_files`) and leaves out the email address. A login in the keyring isn't in the exact scan, but agy's reviewer can't read it there: the keyring answers over D-Bus only, and commands are denied. |
 | Models | `agy models` prints tab-separated `<id>\t<Display Name>` lines on stdout when piped (spinner/status on stderr). |
 | Prompt passing | `-p` / `--print` requires a value and does not read stdin (`-p -` sends literal `"-"`). To keep private prompts out of the process list and avoid Linux `E2BIG` limits on large duplicate checks, the full prompt is written to `<context>/<schema>.prompt.md` and `-p=Read and follow the review instructions in <path>` points the agent at it. |
 | Output & schema | `--output-format json --json-schema <path>` prints a JSON envelope with `conversation_id`, `status` (`SUCCESS` / `ERROR`), `structured_output`, `response`, `error`, `usage`, `num_turns` and `duration_seconds`. |

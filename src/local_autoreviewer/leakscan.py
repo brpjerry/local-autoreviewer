@@ -46,7 +46,8 @@ def scan(text, secrets=()):
     return hits
 
 
-_SECRET_KEY_RE = re.compile(r"token|secret|key|password|authorization", re.IGNORECASE)
+# Not an address: agy keeps the account's as id_token_email, and a review may well quote an email address.
+_SECRET_KEY_RE = re.compile(r"^(?!.*email).*(?:token|secret|key|password|authorization)", re.IGNORECASE)
 
 
 def collect_secrets_from(value, fields=()):

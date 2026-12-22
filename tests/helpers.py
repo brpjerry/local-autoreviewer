@@ -2,6 +2,7 @@
 """Shared test fixtures: a local git 'GitHub', a fake GitHub API and fake agents."""
 
 import itertools
+import json
 import os
 import subprocess
 import sys
@@ -196,6 +197,20 @@ class FakeGitHub:
         return None
 
 
+def write_agy_login(home):
+    """A made-up Antigravity login in agy's file and shape. Returns its secrets; neither looks like a Google
+    token, so only the exact scan can find them."""
+    access, refresh = "made-up-access-value-0123456789", "made-up-refresh-value-9876543210"
+    path = Path(home, ".gemini/antigravity-cli/antigravity-oauth-token")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "token": {"access_token": access, "token_type": "Bearer", "refresh_token": refresh,
+                  "expiry": "2027-01-15T08:00:00.000000000-08:00", "expires_in": 3599},
+        "auth_method": "consumer", "id_token_email": "someone@example.com"}))
+    path.chmod(0o600)
+    return access, refresh
+
+
 def agent_command(tmp, name, mode):
     """A wrapper script that runs the fake agent in a given mode, logging to <tmp>/<name>.log."""
     script = Path(tmp) / f"fake-{name}-{mode}"
@@ -267,6 +282,5 @@ class EnvTestCase(unittest.TestCase):
             limits=lambda agent, now: self.plan_limits.get(agent.limits_key(), []))  # offline: never the real ones
 
     def agent_log(self, name):
-        import json
         path = self.tmp / f"{name}.log"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
