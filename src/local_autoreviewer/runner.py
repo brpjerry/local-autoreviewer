@@ -7,12 +7,15 @@ tree (including Codex's sandbox children). DirectRunner uses a process group and
 for tests and hosts without a user manager. A future PodmanRunner fits the same shape.
 """
 
+import logging
 import os
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 
+log = logging.getLogger(__name__)
 SLICE = "autoreviewer.slice"  # no dashes: systemd treats them as slice nesting
 
 
@@ -53,11 +56,9 @@ class _Runner:
                                     stdout=out, stderr=err, start_new_session=True)
             timed_out = cancelled = False
             try:  # from the first byte of input, so an interrupt at any point stops the agent
-                try:
-                    proc.stdin.write(inv.stdin)
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass
+                # In a thread, as an agent that doesn't read a prompt larger than the pipe's buffer blocks the
+                # write: the timeout and cancel checks run meanwhile, and stopping the agent ends the write.
+                threading.Thread(target=_feed, args=(proc.stdin, inv.stdin), daemon=True).start()
                 while True:
                     try:
                         returncode = proc.wait(timeout=self.poll_interval)
@@ -77,10 +78,6 @@ class _Runner:
                             returncode = proc.wait()
                         break
             except BaseException:  # Ctrl-C: the agent runs in its own session, so stop it here
-                try:
-                    proc.stdin.close()  # interrupted mid-write, it is still open
-                except OSError:
-                    pass
                 self._stop(inv, proc)
                 try:
                     proc.wait(timeout=10)
@@ -92,6 +89,14 @@ class _Runner:
                         pass
                 raise
         return RunResult(returncode, timed_out, cancelled, time.monotonic() - start)
+
+
+def _feed(stream, data):
+    try:
+        with stream:
+            stream.write(data)
+    except BrokenPipeError:  # the agent ended, or was stopped, without reading all of it
+        pass
 
 
 class LocalRunner(_Runner):
@@ -126,7 +131,15 @@ class DirectRunner(_Runner):
 
 
 def stop_unit(unit):
-    subprocess.run(["systemctl", "--user", "stop", f"{unit}.scope"], capture_output=True, timeout=60)
+    """Stop a scope, killing it if it takes too long (systemd itself gives a scope 90 seconds by default). Never
+    raises for a slow stop, so the job still ends as timed out or cancelled."""
+    for command, limit in (("stop", 60), ("kill --signal=SIGKILL", 30)):
+        try:
+            subprocess.run(["systemctl", "--user", *command.split(), f"{unit}.scope"], capture_output=True,
+                           timeout=limit)
+            return
+        except subprocess.TimeoutExpired:
+            log.warning("%s.scope: `systemctl %s` did not finish in %d seconds", unit, command, limit)
 
 
 def make_runner():
