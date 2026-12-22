@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import REPO, EnvTestCase, make_config
-from local_autoreviewer import combine, db, events, limits, pipeline, review, suggestions
+from tests.helpers import OWNER, REPO, EnvTestCase, make_config
+from local_autoreviewer import combine, db, events, limits, maintenance, pipeline, review, suggestions
 from local_autoreviewer.github import GitHubError
 from local_autoreviewer.worker import Worker
 
@@ -204,10 +204,49 @@ class RoundTests(EnvTestCase):
         self.run_job(svc, claude)
         conn = svc.connect()
         with db.transaction(conn):
-            events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc")
+            events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", now=self.clock())
         conn.close()
         self.assertEqual(self.job(svc, claude)["status"], "superseded")
         self.assertEqual(self.job(svc, codex)["cancel_requested"], 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_stopped_review_is_cleaned_up_once_it_expires(self):
+        """However a push or a close finds a review that has a checkout, the checkout goes after retain_jobs."""
+        def push(svc, conn):
+            event = events.PrEvent(repo=REPO, number=1, action="synchronize", head_sha="b" * 40, base_ref="main",
+                                   is_draft=False, author=OWNER, source="poll")
+            events.ingest(conn, svc.config, event, now=self.clock(), token_owner=OWNER)
+
+        def close(svc, conn):
+            event = events.PrEvent(repo=REPO, number=1, action="closed", head_sha=self.head, base_ref="main",
+                                   is_draft=False, author=OWNER, source="poll")
+            events.ingest(conn, svc.config, event, now=self.clock(), token_owner=OWNER)
+
+        retried = make_config(self.tmp, claude="fail")
+        for name, cfg, left, stop, ended in (("waiting, push", self.cfg, "waiting", push, "superseded"),
+                                             ("waiting, close", self.cfg, "waiting", close, "cancelled"),
+                                             ("retry, push", retried, "queued", push, "superseded")):
+            with self.subTest(name):
+                svc, (claude, _codex) = self.queue(cfg)
+                self.assertEqual(self.run_job(svc, claude), left)
+                job_dir = pipeline.job_paths(self.state, claude)
+                self.assertTrue(Path(job_dir.worktree).is_dir())
+                self.clock.advance(60)
+                conn = svc.connect()
+                with db.transaction(conn):
+                    stop(svc, conn)
+                conn.close()
+                job = self.job(svc, claude)
+                self.assertEqual((job["status"], job["finished_at"]), (ended, self.clock()))
+
+                self.clock.advance(svc.config.service.retain_jobs)
+                maintenance.housekeeping(svc)
+                self.assertTrue(Path(job_dir.worktree).is_dir())  # kept for all of retain_jobs
+                self.clock.advance(1)
+                maintenance.housekeeping(svc)
+                self.assertFalse(Path(job_dir.worktree).exists())
+                self.assertFalse(Path(job_dir.context).exists())
+                self.assertTrue(Path(job_dir.out).is_dir())
 
     def test_a_failed_round_post_is_retried_once_for_all(self):
         svc, (claude, codex) = self.queue()
@@ -279,7 +318,7 @@ class RoundTests(EnvTestCase):
             token, thread, result = self.start_in_thread(svc, codex)
             conn = svc.connect()
             with db.transaction(conn):
-                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc")
+                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", now=self.clock())
             conn.close()
             token.cancel("superseded by abc")
             thread.join(20)

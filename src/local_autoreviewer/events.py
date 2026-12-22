@@ -44,7 +44,7 @@ def record(conn, event, now):
     return bool(cursor.rowcount)
 
 
-def stop_jobs(conn, repo, number, status, reason, *, agent=None, keep=None):
+def stop_jobs(conn, repo, number, status, reason, *, now, agent=None, keep=None):
     """Supersede/cancel active jobs. Queued ones, and finished reviews still waiting to be posted, end
     now; running and posting ones get a cancel request."""
     stopped = []
@@ -52,7 +52,7 @@ def stop_jobs(conn, repo, number, status, reason, *, agent=None, keep=None):
         if keep and keep(job):
             continue
         if job["status"] in ("queued", "waiting"):
-            db.update_job(conn, job["id"], status=status, reason=reason)
+            db.update_job(conn, job["id"], status=status, reason=reason, finished_at=now)
         else:
             db.update_job(conn, job["id"], cancel_requested=1, reason=reason)
         stopped.append(job["id"])
@@ -127,7 +127,8 @@ def ingest(conn, cfg, event, *, now, token_owner, headroom=None):
             return (event.action != "closed" and job["source"] in ("manual", db.FOREGROUND)
                     and job["head_sha"] == event.head_sha and job["base_ref"] == event.base_ref)
 
-        stopped = stop_jobs(conn, repo, event.number, "cancelled", reason, keep=requested_for_this_target)
+        stopped = stop_jobs(conn, repo, event.number, "cancelled", reason, now=now,
+                            keep=requested_for_this_target)
         if stopped:
             log.info("%s#%s %s: cancelled jobs %s", repo, event.number, event.action, stopped)
         return []
@@ -156,13 +157,14 @@ def ingest(conn, cfg, event, *, now, token_owner, headroom=None):
         # In smart mode, the chosen reviewer can change between pushes (e.g. PR body edited),
         # so supersede active jobs for older heads/bases regardless of which agent was queued before.
         superseded = stop_jobs(conn, repo, event.number, "superseded",
-                               f"superseded by {event.head_sha[:12]}", keep=same_target)
+                               f"superseded by {event.head_sha[:12]}", now=now, keep=same_target)
         if superseded:
             log.info("%s#%s: superseded jobs %s", repo, event.number, superseded)
     for agent in agents:
         if not smart:
             superseded = stop_jobs(conn, repo, event.number, "superseded",
-                                   f"superseded by {event.head_sha[:12]}", agent=agent, keep=same_target)
+                                   f"superseded by {event.head_sha[:12]}", now=now, agent=agent,
+                                   keep=same_target)
             if superseded:
                 log.info("%s#%s %s: superseded jobs %s", repo, event.number, agent, superseded)
         rerun = 0

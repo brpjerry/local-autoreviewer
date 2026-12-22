@@ -478,7 +478,7 @@ class PipelineTests(EnvTestCase):
         svc, (job_id,) = self.foreground()
         conn = svc.connect()
         with db.transaction(conn):  # a push while another agent's job of the same `review` ran
-            events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc")
+            events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", now=self.clock())
         conn.close()
         self.assertEqual(pipeline.run_foreground(svc, job_id), "superseded")
         self.assertEqual(self.agent_log("claude"), [])
@@ -545,7 +545,7 @@ class PipelineTests(EnvTestCase):
         self.github.find_marked_review = failing_lookup
         conn = svc.connect()
         with db.transaction(conn):
-            events.stop_jobs(conn, REPO, 1, "cancelled", "PR closed")
+            events.stop_jobs(conn, REPO, 1, "cancelled", "PR closed", now=self.clock())
         conn.close()
         self.clock.advance(pipeline.POST_RECOVERY_RETRY)
         recover_posts(Worker(lambda cfg: svc, None), svc)
@@ -645,7 +645,7 @@ class PipelineTests(EnvTestCase):
         self.github.set_pr(1, self.head, base="release")
         conn = svc.connect()
         with db.transaction(conn):  # what the poll does on seeing the retarget
-            events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", agent="claude")
+            events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", now=self.clock(), agent="claude")
         conn.close()
         self.clock.advance(pipeline.POST_RECOVERY_RETRY)
         recover_posts(Worker(lambda cfg: svc, None), svc)
@@ -659,7 +659,7 @@ class PipelineTests(EnvTestCase):
         del self.github.post_review
         conn = svc.connect()
         with db.transaction(conn):  # the head moved during the backoff and then came back
-            events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", agent="claude")
+            events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", now=self.clock(), agent="claude")
         conn.close()
         self.clock.advance(pipeline.POST_RECOVERY_RETRY)
         recover_posts(Worker(lambda cfg: svc, None), svc)
@@ -704,7 +704,7 @@ class PipelineTests(EnvTestCase):
             if len(waits) == 3:
                 conn = svc.connect()
                 with db.transaction(conn):  # the poll sees the close
-                    events.stop_jobs(conn, REPO, 1, "cancelled", "PR closed")
+                    events.stop_jobs(conn, REPO, 1, "cancelled", "PR closed", now=self.clock())
                 conn.close()
 
         self.assertEqual(pipeline.run_foreground(svc, job_id, sleep=sleep), "cancelled")
@@ -859,7 +859,8 @@ class PipelineTests(EnvTestCase):
             conn = svc.connect()
             with db.transaction(conn):
                 db.update_job(conn, job_id_, status="queued", not_before=self.clock() + 1800, reason="retry: usage limit")
-                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc")  # a poll, right after
+                # a poll, right after
+                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", now=self.clock())
             conn.close()
             return "queued"
 
@@ -889,7 +890,7 @@ class PipelineTests(EnvTestCase):
             self.clock.advance(seconds)
             conn = svc.connect()
             with db.transaction(conn):
-                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc")
+                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", now=self.clock())
             conn.close()
 
         self.assertEqual(pipeline.run_foreground(svc, job_id, sleep=sleep), "superseded")
@@ -906,7 +907,7 @@ class PipelineTests(EnvTestCase):
                 time.sleep(0.05)
             conn = svc.connect()
             with db.transaction(conn):
-                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc")
+                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", now=self.clock())
             conn.close()
             thread.join(20)
         self.assertEqual(result["s"], "superseded")
@@ -959,7 +960,7 @@ class PipelineTests(EnvTestCase):
                 time.sleep(0.05)
             conn = real_connect()
             with db.transaction(conn):
-                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc")
+                events.stop_jobs(conn, REPO, 1, "superseded", "superseded by abc", now=self.clock())
             conn.close()
             thread.join(20)
         self.assertEqual(failed, [True])
