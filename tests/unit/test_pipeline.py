@@ -343,7 +343,7 @@ class PipelineTests(EnvTestCase):
         home = self.tmp / "home"
         write_agy_login(home)
         svc, (job_id,) = self.queue(make_config(self.tmp, agy="leak_agy_login"), agents=("agy",))
-        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+        with mock.patch.dict(os.environ, {"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share")}):
             svc.secrets = lambda: cli.local_secrets(self.state)
             self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "blocked")
         self.assertEqual(self.github.posted, [])

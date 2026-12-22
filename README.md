@@ -193,7 +193,7 @@ The known gap is that Codex **can read outside the checkout**. Set `[agents.code
 **Before posting:**
 - The duplicate check runs the agent with the same locked-down flags and config as its review, in the same checkout.
 - The review is rebuilt from structured output. HTML comments are escaped, @mentions neutralized, embedded images dropped, and the body capped at 65,536 characters.
-- It is scanned for credential patterns (each review, and again the merged post), and for exact, base64, hex and reversed copies of the GitHub and Forgejo tokens and the local Claude, Codex, opencode and Antigravity credentials (opencode's are read from its database, yours and the reviews'; Antigravity's from `~/.gemini/antigravity-cli/antigravity-oauth-token`, unless agy keeps its login in the system keyring, which a reviewer without a shell can't read). A match marks the job `blocked`, and nothing is posted.
+- It is scanned for credential patterns (each review, and again the merged post), and for exact, base64, hex and reversed copies of the GitHub and Forgejo tokens and the local Claude, Codex, opencode and Antigravity credentials (opencode's are read from its database, yours and the reviews'; Antigravity's from `~/.gemini/antigravity-cli/antigravity-oauth-token`, unless agy keeps its login in the system keyring, which no reviewer can reach). A match marks the job `blocked`, and nothing is posted.
 - The PR head is re-checked immediately before posting, so a review of a superseded commit is never posted.
 
 ## Files
