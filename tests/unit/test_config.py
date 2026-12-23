@@ -44,6 +44,17 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(config.ConfigError):
                 config.parse(data)
 
+    # Bugs caught: 0, False positives: 0
+    def test_parallel_reviews(self):
+        cfg = config.parse({"service": {"max_running": 4}, "agents": {"codex": {"max_parallel": 3}}})
+        self.assertEqual((cfg.agents["codex"].max_parallel, cfg.agents["claude"].max_parallel), (3, 1))
+        self.assertEqual(cfg.service.max_running, 4)
+        self.assertEqual(config.parse({}).service.max_running, 0)  # no overall limit
+        for data in ({"agents": {"codex": {"max_parallel": 0}}}, {"agents": {"codex": {"max_parallel": True}}},
+                     {"agents": {"codex": {"max_parallel": "2"}}}, {"service": {"max_running": -1}}):
+            with self.subTest(data=data), self.assertRaises(config.ConfigError):
+                config.parse(data)
+
     def test_further_reviewers(self):
         cfg = config.parse({
             "defaults": {"agents": ["codex", "codex-sol", "claude-sonnet"]},

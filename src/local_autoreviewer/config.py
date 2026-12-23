@@ -54,6 +54,7 @@ class AgentConfig:
     memory_max: str = "3G"
     tasks_max: int = 512
     mode: str = "shell"  # codex only: "shell" | "inline"
+    max_parallel: int = 1  # reviews this reviewer may run at once
 
     @property
     def type(self):
@@ -175,6 +176,7 @@ class ServiceConfig:
     max_attempts: int = 3
     combine_wait: int = 30 * 60  # how long a finished review waits for a queued review of its commit (see pipeline.due)
     min_limit_left: int = 10  # percent of each plan usage limit reviews leave you; 0: don't check
+    max_running: int = 0  # reviews the worker may run at once, of all reviewers together; 0: no limit
 
 
 @dataclass(frozen=True)
@@ -189,10 +191,10 @@ class Config:
 
 
 _SERVICE_KEYS = {"paused", "review_timeout", "settle", "max_reviews_per_day", "bootstrap", "retain_jobs", "max_attempts",
-                 "combine_wait", "min_limit_left"}
+                 "combine_wait", "min_limit_left", "max_running"}
 _REPO_KEYS = {"agents", "smart_reviewer", "authors", "project_docs", "max_changed_files", "max_diff_bytes",
               "diff_exclude", "test_paths", "post", "extra_instructions"}
-_AGENT_KEYS = {"command", "model", "effort", "memory_max", "tasks_max", "mode"}
+_AGENT_KEYS = {"command", "model", "effort", "memory_max", "tasks_max", "mode", "max_parallel"}
 _DEFAULTS = {
     "agents": ["claude", "codex"],
     "smart_reviewer": None,
@@ -334,8 +336,11 @@ def _agent(name, table):
     for key in ("command", "model", "effort", "memory_max", "mode"):
         if key in values:
             _typed(values[key], str, f"{where}.{key}")
-    if "tasks_max" in values:
-        _typed(values["tasks_max"], int, f"{where}.tasks_max")
+    for key in ("tasks_max", "max_parallel"):
+        if key in values:
+            _typed(values[key], int, f"{where}.{key}")
+    if values.get("max_parallel", 1) < 1:
+        raise ConfigError(f"{where}.max_parallel: expected 1 or more")
     if "memory_max" in values and not _MEMORY_RE.match(values["memory_max"]):
         raise ConfigError(f"{where}.memory_max: expected e.g. '3G' or '512M'")
     if values.get("mode", "shell") not in ("shell", "inline"):
@@ -359,7 +364,10 @@ def parse(data, path=None):
         max_attempts=_typed(service_table.get("max_attempts", 3), int, "service.max_attempts"),
         combine_wait=parse_duration(service_table.get("combine_wait", "30m"), "service.combine_wait"),
         min_limit_left=_typed(service_table.get("min_limit_left", 10), int, "service.min_limit_left"),
+        max_running=_typed(service_table.get("max_running", 0), int, "service.max_running"),
     )
+    if service.max_running < 0:
+        raise ConfigError("service.max_running: expected 0 (no limit) or more")
     if not 0 <= service.min_limit_left <= 100:
         raise ConfigError("service.min_limit_left: expected a percentage from 0 to 100")
     if service.bootstrap not in ("baseline", "review"):

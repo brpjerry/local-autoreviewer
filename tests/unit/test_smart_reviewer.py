@@ -216,9 +216,9 @@ class SmartReviewerLifecycleTests(EnvTestCase):
                          [("codex", "a", "superseded"), ("agy-neon", "b", "queued")])
         self.assertEqual(self.jobs(svc)[1]["fallback_agent"], "codex")
 
-    def two_opus_prs_for_codex(self):
+    def two_opus_prs_for_codex(self, **kwargs):
         """Two Claude-written PRs, both queued for codex, whose week has the most room per day."""
-        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES)
+        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES, **kwargs)
         now, day, week = self.clock(), 86400, limits.WEEK
         self.plan_limits[make_agent(svc.config.agents["codex"], self.state).limits_key()] = [
             Limit("weekly", 50.0, now + day, "", week)]
@@ -290,6 +290,26 @@ class SmartReviewerLifecycleTests(EnvTestCase):
             conn.execute("UPDATE jobs SET review_recorded=1 WHERE number=2")
         conn.close()
         self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex"})
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_free_reviewer_takes_over_as_many_reviews_as_its_max_parallel(self):
+        svc = self.two_opus_prs_for_codex(further={"agy-neon": {"model": "gemini-4-neon-high", "max_parallel": 2}})
+        self.github.set_pr(3, "c" * 40, body="From: Claude Opus 5.5\n\nImplements Z.")
+        poll_mod.poll(svc)
+        self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex", 2: "agy-neon", 3: "agy-neon"})
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_reviewer_already_on_the_commit_does_not_take_it_over_again(self):
+        svc = self.two_opus_prs_for_codex(further={"agy-neon": {"model": "gemini-4-neon-high", "max_parallel": 2}})
+        conn = svc.connect()
+        with db.transaction(conn):  # agy-neon asked for PR 2 by name, too
+            events.ingest(conn, svc.config, events.PrEvent(
+                repo=REPO, number=2, action="opened", head_sha="b" * 40, base_ref="main", is_draft=False,
+                author=OWNER, source="manual", agents=("agy-neon",)), now=self.clock(), token_owner=OWNER)
+        conn.close()
+        self.claim(svc, Worker(lambda c: svc, None))
+        self.assertEqual(sorted((j["number"], j["agent"], j["status"]) for j in self.jobs(svc)),
+                         [(1, "codex", "running"), (2, "agy-neon", "running"), (2, "codex", "queued")])
 
     # Bugs caught: 0, False positives: 0
     def test_a_review_stays_queued_when_no_free_reviewer_is_ready_or_it_was_asked_of_one(self):

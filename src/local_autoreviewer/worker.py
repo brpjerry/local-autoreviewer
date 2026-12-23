@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Long-running worker: claims queued jobs, runs at most one per agent, honours cancels."""
+"""Long-running worker: claims queued jobs, runs up to each agent's max_parallel at once, honours cancels."""
 
+import collections
 import fcntl
 import json
 import logging
@@ -138,7 +139,10 @@ class Worker:
         self._start_posts(svc, rows, self._post_waiting, "post")
 
     def _start_posts(self, svc, rows, target, name):
+        cap = svc.config.service.max_running
         for row in rows:
+            if cap and len(self.threads) >= cap:
+                return  # the rest stay due for a later tick
             if row["id"] in self.threads:
                 continue  # one of our job threads is posting it right now
             if row["source"] == db.FOREGROUND:
@@ -234,27 +238,43 @@ class Worker:
             self.cap_logged.add((agent, day))
         return True
 
+    def slots(self, svc):
+        """The reviews each agent may still start, {agent: count} for those with room (its max_parallel less the
+        jobs it runs, posts included), and how many in all (service.max_running less every job; None: no limit)."""
+        running = collections.Counter(agent for (_t, _c, agent) in self.threads.values())
+        free = {name: agent.max_parallel - running[name] for name, agent in svc.config.agents.items()
+                if agent.max_parallel > running[name]}
+        cap = svc.config.service.max_running
+        return free, (max(0, cap - len(self.threads)) if cap else None)
+
     def claim(self, svc):
-        busy = {agent for (_t, _c, agent) in self.threads.values()}
-        free = [agent for agent in svc.config.agents if agent not in busy]
-        if not free:
+        free, total = self.slots(svc)
+        if not free or total == 0:
             return
         now = svc.now()
         day = start_of_local_day(now)
         conn = svc.connect()
         try:
-            for agent in free:
+            # The oldest due review of any reviewer with room first, so under max_running no reviewer starves another.
+            while free and total != 0:
                 with db.transaction(conn):
+                    job = conn.execute(
+                        f"SELECT id, agent FROM jobs WHERE status='queued' AND agent IN ({','.join('?' * len(free))})"
+                        " AND not_before<=? AND source!=? ORDER BY not_before, id LIMIT 1",
+                        (*free, now, db.FOREGROUND)).fetchone()
+                    if job is None:
+                        break
+                    agent = job["agent"]
                     held = held_agents(svc.state)  # under the write lock: see held_agents
                     if {agent, agent_type(agent), "all"} & held or self._capped(conn, svc, agent, day):
-                        continue
-                    job = conn.execute(
-                        "SELECT * FROM jobs WHERE status='queued' AND agent=? AND not_before<=? AND source!=?"
-                        " ORDER BY not_before, id LIMIT 1", (agent, now, db.FOREGROUND)).fetchone()
-                    if job is None:
+                        del free[agent]
                         continue
                     db.update_job(conn, job["id"], status="running", started_at=now, cancel_requested=0)
                 self._start(svc, job["id"], agent)
+                free[agent] -= 1
+                if not free[agent]:
+                    del free[agent]
+                total = None if total is None else total - 1
             self.stand_in(svc, conn, now, day)
         finally:
             conn.close()
@@ -266,15 +286,15 @@ class Worker:
         thread.start()
 
     def stand_in(self, svc, conn, now, day):
-        """Hand reviews the smart reviewer queued for a reviewer that is busy with another review to a free one:
+        """Hand reviews the smart reviewer queued for a reviewer that runs as many reviews as it may to a free one:
         the best-ranked of the PR's reviewers whose plan is ready (SmartReviewerConfig.stand_in), and if that one
         is held or at its daily cap, the next. The reviewer it was queued for becomes its fallback. Only reviews
         with a fallback are handed over: not ones queued for a reviewer named on purpose (`--agent`), nor ones a
         fallback already took over. Nor is one whose findings are recorded (a post's recovery reruns it), which
         belong to its reviewer; one requeued after it started leaves its earlier run's session and usage behind."""
-        busy = {agent for (_t, _c, agent) in self.threads.values()}
-        free = [agent for agent in svc.config.agents if agent not in busy]
-        if not free or not busy:
+        free, total = self.slots(svc)
+        busy = {agent for (_t, _c, agent) in self.threads.values()} - set(free)
+        if not free or not busy or total == 0:
             return
         rows = conn.execute(
             "SELECT jobs.*, prs.body AS pr_body FROM jobs JOIN prs USING (repo, number)"
@@ -283,7 +303,7 @@ class Worker:
             f" AND jobs.agent IN ({','.join('?' * len(busy))}) ORDER BY jobs.not_before, jobs.id",
             (now, db.FOREGROUND, *sorted(busy))).fetchall()
         for row in rows:
-            if not free:
+            if not free or total == 0:
                 return
             repo_cfg = svc.config.repo(row["repo"])
             if repo_cfg is None or repo_cfg.smart_reviewer is None:
@@ -294,16 +314,22 @@ class Worker:
                 continue  # don't read limits for nothing
             # Read before the write lock (see smart_headroom); per process, readings are kept for minutes.
             headroom = pipeline.smart_headroom(svc, repo_cfg, now, agents=candidates)
-            while (agent := smart.stand_in(body, row["agent"], free, headroom)) is not None:
+            eligible = set(candidates)
+            while (agent := smart.stand_in(body, row["agent"], eligible, headroom)) is not None:
+                eligible.remove(agent)
                 with db.transaction(conn):
                     held = held_agents(svc.state)  # under the write lock: see held_agents
                     if {agent, agent_type(agent), "all"} & held or self._capped(conn, svc, agent, day):
-                        free.remove(agent)
+                        del free[agent]
                         continue  # the next-best, if any
                     job = conn.execute("SELECT * FROM jobs WHERE id=? AND status='queued' AND agent=?",
                                        (row["id"], row["agent"])).fetchone()
                     if job is None:
                         break  # cancelled or superseded meanwhile
+                    if any(other["head_sha"] == job["head_sha"] and other["base_ref"] == job["base_ref"]
+                           and not db.is_trial(other)
+                           for other in db.active_jobs(conn, job["repo"], job["number"], agent)):
+                        continue  # it already reviews this commit (asked by name): the next-best, if any
                     db.update_job(conn, job["id"], agent=agent, model=svc.config.agents[agent].model,
                                   fallback_agent=job["agent"], status="running", started_at=now, cancel_requested=0,
                                   session_id=None, scope_unit=None, usage_json=None,
@@ -311,8 +337,11 @@ class Worker:
                                                       job["base_ref"], agent))
                 log.info("job %s: %s is busy; %s takes over %s#%s", job["id"], job["agent"], agent, job["repo"],
                          job["number"])
-                free.remove(agent)
                 self._start(svc, job["id"], agent)
+                free[agent] -= 1
+                if not free[agent]:
+                    del free[agent]
+                total = None if total is None else total - 1
                 break
 
     def _run_job(self, svc, job_id, token):

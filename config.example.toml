@@ -18,6 +18,8 @@ min_limit_left = 10        # percent of each plan usage limit (5-hour, weekly, .
                            # and a review that hits a limit waits 30 minutes and tries again, unless it can hand
                            # off to its smart reviewer's fallback
 # max_attempts = 3
+# max_running = 0          # reviews the worker runs at once across all reviewers; 0: no overall limit (each
+                           # reviewer's max_parallel still applies; foreground `review` runs outside both)
 
 [defaults]                 # every [[repo]] inherits these and may override any of them
 # agents = ["claude", "codex"]  # built-in default (leave commented if using [defaults.smart_reviewer])
@@ -41,6 +43,8 @@ model = ""                 # empty: codex's default model
 effort = ""                # e.g. "high"; empty: codex's default
 mode = "shell"             # "inline": no shell tool; the diff and changed files are put in the prompt
 # memory_max = "3G"
+# max_parallel = 1         # reviews the worker runs at once for this reviewer (any reviewer takes this key);
+                           # each one may use up to memory_max and draws on the same plan limits
 
 # [agents.opencode]
 # model = "opencode/deepseek-v4.1-flash-free"   # provider/model; free models need no login, OpenCode Go
