@@ -254,13 +254,66 @@ class Worker:
                     if job is None:
                         continue
                     db.update_job(conn, job["id"], status="running", started_at=now, cancel_requested=0)
-                token = pipeline.CancelToken()
-                thread = threading.Thread(target=self._run_job, args=(svc, job["id"], token),
-                                          name=f"job-{job['id']}")
-                self.threads[job["id"]] = (thread, token, agent)
-                thread.start()
+                self._start(svc, job["id"], agent)
+            self.stand_in(svc, conn, now, day)
         finally:
             conn.close()
+
+    def _start(self, svc, job_id, agent):
+        token = pipeline.CancelToken()
+        thread = threading.Thread(target=self._run_job, args=(svc, job_id, token), name=f"job-{job_id}")
+        self.threads[job_id] = (thread, token, agent)
+        thread.start()
+
+    def stand_in(self, svc, conn, now, day):
+        """Hand reviews the smart reviewer queued for a reviewer that is busy with another review to a free one:
+        the best-ranked of the PR's reviewers whose plan is ready (SmartReviewerConfig.stand_in), and if that one
+        is held or at its daily cap, the next. The reviewer it was queued for becomes its fallback. Only reviews
+        with a fallback are handed over: not ones queued for a reviewer named on purpose (`--agent`), nor ones a
+        fallback already took over. Nor is one whose findings are recorded (a post's recovery reruns it), which
+        belong to its reviewer; one requeued after it started leaves its earlier run's session and usage behind."""
+        busy = {agent for (_t, _c, agent) in self.threads.values()}
+        free = [agent for agent in svc.config.agents if agent not in busy]
+        if not free or not busy:
+            return
+        rows = conn.execute(
+            "SELECT jobs.*, prs.body AS pr_body FROM jobs JOIN prs USING (repo, number)"
+            " WHERE jobs.status='queued' AND jobs.not_before<=? AND jobs.source!=?"
+            " AND jobs.fallback_agent IS NOT NULL AND jobs.review_recorded=0"
+            f" AND jobs.agent IN ({','.join('?' * len(busy))}) ORDER BY jobs.not_before, jobs.id",
+            (now, db.FOREGROUND, *sorted(busy))).fetchall()
+        for row in rows:
+            if not free:
+                return
+            repo_cfg = svc.config.repo(row["repo"])
+            if repo_cfg is None or repo_cfg.smart_reviewer is None:
+                continue
+            smart, body = repo_cfg.smart_reviewer, row["pr_body"] or ""
+            candidates = smart.stand_ins(body, row["agent"], free)
+            if not candidates:
+                continue  # don't read limits for nothing
+            # Read before the write lock (see smart_headroom); per process, readings are kept for minutes.
+            headroom = pipeline.smart_headroom(svc, repo_cfg, now, agents=candidates)
+            while (agent := smart.stand_in(body, row["agent"], free, headroom)) is not None:
+                with db.transaction(conn):
+                    held = held_agents(svc.state)  # under the write lock: see held_agents
+                    if {agent, agent_type(agent), "all"} & held or self._capped(conn, svc, agent, day):
+                        free.remove(agent)
+                        continue  # the next-best, if any
+                    job = conn.execute("SELECT * FROM jobs WHERE id=? AND status='queued' AND agent=?",
+                                       (row["id"], row["agent"])).fetchone()
+                    if job is None:
+                        break  # cancelled or superseded meanwhile
+                    db.update_job(conn, job["id"], agent=agent, model=svc.config.agents[agent].model,
+                                  fallback_agent=job["agent"], status="running", started_at=now, cancel_requested=0,
+                                  session_id=None, scope_unit=None, usage_json=None,
+                                  rerun=db.next_rerun(conn, job["repo"], job["number"], job["head_sha"],
+                                                      job["base_ref"], agent))
+                log.info("job %s: %s is busy; %s takes over %s#%s", job["id"], job["agent"], agent, job["repo"],
+                         job["number"])
+                free.remove(agent)
+                self._start(svc, job["id"], agent)
+                break
 
     def _run_job(self, svc, job_id, token):
         try:

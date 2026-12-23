@@ -127,6 +127,19 @@ class SmartReviewerConfig:
             why += " -> " + ", ".join(f"{agent} ({headroom.get(agent, unknown).note})" for agent in ranked)
         return chosen, fallback, f"{why} -> {chosen}" + (f", then {fallback}" if fallback else "")
 
+    def stand_ins(self, body, busy, free):
+        """The PR body's reviewers that may take over a review queued for `busy` while it reviews something else:
+        those that are free (an iterable of names), best first among equals."""
+        free = set(free)
+        return tuple(agent for agent in self._match(body)[0] if agent != busy and agent in free)
+
+    def stand_in(self, body, busy, free, headroom=None):
+        """The best-ranked of stand_ins whose plan is ready (headroom as for choose; an unknown one counts as
+        ready), or None."""
+        headroom, unknown = headroom or {}, limits.Headroom()
+        ready = [agent for agent in self.stand_ins(body, busy, free) if headroom.get(agent, unknown).ready]
+        return min(ready, key=lambda agent: headroom.get(agent, unknown).rank(), default=None)
+
 
 @dataclass(frozen=True)
 class RepoConfig:

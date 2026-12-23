@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import contextlib
+import fcntl
 import io
 import unittest
 from unittest import mock
@@ -11,6 +12,7 @@ from local_autoreviewer import config, db, events, limits, pipeline
 from local_autoreviewer.agents import make_agent
 from local_autoreviewer.limits import Limit
 from local_autoreviewer.triggers import poll as poll_mod
+from local_autoreviewer.worker import Worker
 
 SMART_RULES = {
     "fallback": "codex",
@@ -127,6 +129,23 @@ class RankedChoiceTests(unittest.TestCase):
 
 
     # Bugs caught: 0, False positives: 0
+    def test_a_free_ready_reviewer_of_the_pr_stands_in_for_a_busy_one(self):
+        room = {"agy-neon": limits.Headroom(11.0, True), "codex": limits.Headroom(50.0, True),
+                "claude": limits.Headroom(30.0, True)}
+        everyone = ("agy-neon", "codex", "claude")
+        self.assertEqual(self.smart.stand_in("From: Claude Opus 5.5", "codex", everyone, room), "agy-neon")
+        # Never the PR author's own family, nor the busy reviewer, nor one that isn't free.
+        self.assertIsNone(self.smart.stand_in("From: Claude Opus 5.5", "codex", ("claude", "codex"), room))
+        self.assertIsNone(self.smart.stand_in("From: Claude Opus 5.5", "agy-neon", ("claude",), room))
+        # Not one whose plan isn't ready (a short limit nearly used up); one whose limits aren't known may.
+        short = {**room, "agy-neon": limits.Headroom(11.0, False, "5-hour 3% left")}
+        self.assertIsNone(self.smart.stand_in("From: Claude Opus 5.5", "codex", everyone, short))
+        self.assertEqual(self.smart.stand_in("From: Claude Opus 5.5", "codex", everyone), "agy-neon")
+        # Untagged: any free reviewer, the best-ranked first.
+        self.assertEqual(self.smart.stand_in("No tag", "codex", everyone, room), "claude")
+        self.assertEqual(self.smart.stand_in("No tag", "claude", everyone, room), "codex")
+
+    # Bugs caught: 0, False positives: 0
     def test_only_the_reviewers_of_a_choice_between_several_are_read(self):
         self.assertEqual(self.smart.competing(["From: Opus"]), ("agy-neon", "codex"))
         self.assertEqual(self.smart.competing(["From: Opus", "From: Neon"]), ("agy-neon", "codex", "claude"))
@@ -196,6 +215,104 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         self.assertEqual([(j["agent"], j["head_sha"][:1], j["status"]) for j in self.jobs(svc)],
                          [("codex", "a", "superseded"), ("agy-neon", "b", "queued")])
         self.assertEqual(self.jobs(svc)[1]["fallback_agent"], "codex")
+
+    def two_opus_prs_for_codex(self):
+        """Two Claude-written PRs, both queued for codex, whose week has the most room per day."""
+        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES)
+        now, day, week = self.clock(), 86400, limits.WEEK
+        self.plan_limits[make_agent(svc.config.agents["codex"], self.state).limits_key()] = [
+            Limit("weekly", 50.0, now + day, "", week)]
+        self.plan_limits["agy"] = [Limit("weekly (Gemini Models)", 45.0, now + 5 * day, "gemini", week)]
+        self.github.set_pr(1, "a" * 40, body="From: Claude Opus 5.5\n\nImplements X.")
+        self.github.set_pr(2, "b" * 40, body="From: Claude Opus 5.5\n\nImplements Y.")
+        poll_mod.poll(svc)
+        self.assertEqual([(j["agent"], j["fallback_agent"]) for j in self.jobs(svc)],
+                         [("codex", "agy-neon"), ("codex", "agy-neon")])
+        return svc
+
+    def claim(self, svc, worker):
+        """What the worker is running after a claim: {PR number: agent}. The reviews themselves don't run, but
+        the worker counts them until it reaps them."""
+        with mock.patch.object(Worker, "_run_job"):
+            worker.claim(svc)
+            for thread, _token, _agent in worker.threads.values():
+                thread.join(5)
+        running = {j["id"]: j["number"] for j in self.jobs(svc, "status='running'")}
+        return {running[job_id]: agent for job_id, (_t, _c, agent) in worker.threads.items()}
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_review_queued_for_a_busy_reviewer_goes_to_a_free_one(self):
+        svc = self.two_opus_prs_for_codex()
+        reads, read = [], svc.limits
+        svc.limits = lambda agent, at: reads.append(agent.limits_key()) or read(agent, at)
+        self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex", 2: "agy-neon"})  # never claude, for Claude's own PR
+        self.assertEqual(reads, ["agy"])  # only the free reviewer's limits
+        moved = self.jobs(svc, "number=2")[0]
+        self.assertEqual((moved["agent"], moved["model"], moved["fallback_agent"]),
+                         ("agy-neon", "gemini-4-neon-high", "codex"))  # a used-up limit hands it back
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_held_stand_in_passes_the_review_to_the_next_free_reviewer(self):
+        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES)
+        self.github.set_pr(1, "a" * 40, body="No tag")
+        self.github.set_pr(2, "b" * 40, body="No tag")
+        poll_mod.poll(svc)  # untagged, nothing known: the fallback, codex, then agy-neon, then claude
+        self.assertEqual([j["agent"] for j in self.jobs(svc)], ["codex", "codex"])
+        (self.state / "holds").mkdir()
+        with open(self.state / "holds" / "test.lock", "w") as hold:
+            fcntl.flock(hold, fcntl.LOCK_EX)
+            hold.write("agy-neon")
+            hold.flush()
+            self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex", 2: "claude"})
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_requeued_review_changes_hands_without_its_earlier_run(self):
+        svc = self.two_opus_prs_for_codex()
+        conn = svc.connect()
+        with db.transaction(conn):  # PR 2 ran on codex before a restart put it back in the queue
+            conn.execute("UPDATE jobs SET session_id='codex-session', scope_unit='unit-2', usage_json='{}',"
+                         " rerun=0 WHERE number=2")
+            # agy-neon reviewed this head before, as when a body edit routed it there and back.
+            conn.execute("INSERT INTO jobs (repo, number, head_sha, base_ref, agent, source, status, not_before,"
+                         " created_at, rerun) SELECT repo, number, head_sha, base_ref, 'agy-neon', source, 'cancelled',"
+                         " not_before, created_at, 0 FROM jobs WHERE number=2")
+        conn.close()
+        self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex", 2: "agy-neon"})
+        moved = self.jobs(svc, "number=2 AND status='running'")[0]
+        self.assertEqual((moved["session_id"], moved["scope_unit"], moved["usage_json"], moved["rerun"]),
+                         (None, None, None, 1))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_review_whose_findings_are_recorded_stays_with_its_reviewer(self):
+        svc = self.two_opus_prs_for_codex()
+        conn = svc.connect()
+        with db.transaction(conn):
+            conn.execute("UPDATE jobs SET review_recorded=1 WHERE number=2")
+        conn.close()
+        self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex"})
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_review_stays_queued_when_no_free_reviewer_is_ready_or_it_was_asked_of_one(self):
+        svc = self.two_opus_prs_for_codex()
+        now = self.clock()
+        self.plan_limits["agy"].append(Limit("5-hour", 97.0, now + 3600, "gemini", 5 * 3600))
+        worker = Worker(lambda c: svc, None)
+        self.assertEqual(self.claim(svc, worker), {1: "codex"})
+        self.assertEqual([(j["number"], j["agent"], j["status"]) for j in self.jobs(svc, "status='queued'")],
+                         [(2, "codex", "queued")])
+
+        # A review asked of one reviewer by name (`enqueue --agent`) waits for it, however free the others are.
+        self.plan_limits["agy"].pop()
+        conn = svc.connect()
+        with db.transaction(conn):
+            conn.execute("UPDATE jobs SET status='cancelled' WHERE number=2")
+            events.ingest(conn, svc.config, events.PrEvent(
+                repo=REPO, number=2, action="opened", head_sha="b" * 40, base_ref="main", is_draft=False,
+                author=OWNER, source="manual", agents=("codex",)), now=now, token_owner=OWNER)
+        conn.close()
+        self.assertEqual(self.claim(svc, worker), {1: "codex"})  # codex still reviews PR 1
+        self.assertEqual([(j["agent"], j["fallback_agent"]) for j in self.jobs(svc, "status='queued'")],
+                         [("codex", None)])
 
     # Bugs caught: 0, False positives: 0
     def test_body_edit_before_push_supersedes_previous_different_agent(self):
