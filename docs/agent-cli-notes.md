@@ -78,6 +78,7 @@ Verified on 2026-11-30 against **agy 1.5.20** with `gemini-4-hydrogen-low` and a
 | `MemoryMax`, `TasksMax` | Applied to the scope's cgroup (`memory.max`, `pids.max`). |
 | OOM enforcement | Needs `MemorySwapMax=0`. Without it, swap (for example zram) absorbs the overrun. With it, a 200 MiB allocation under a 64 MiB limit is killed (exit 137). |
 | Kill tree | `systemctl --user stop <scope>` kills every process in it, including a `setsid` child. |
+| Slow stop | A scope whose processes ignore SIGTERM stops only after systemd's stop timeout (90 seconds by default). `systemctl --user kill --signal=SIGKILL <scope>` ends them all at once, a `setsid` child included, and the pending stop completes. |
 | Slice naming | Dashes nest slices: `foo-bar.slice` lives under `foo.slice`. Hence `autoreviewer.slice`. |
 
 ## Plan usage limits
