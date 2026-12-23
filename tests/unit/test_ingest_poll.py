@@ -5,11 +5,13 @@ import os
 import sqlite3
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from tests.helpers import OWNER, REPO, EnvTestCase, iso, make_config
-from local_autoreviewer import db, events
+from local_autoreviewer import db, events, maintenance, pipeline
 from local_autoreviewer.github import GitHubError
+from local_autoreviewer.gitops import GitError
 from local_autoreviewer.triggers import poll as poll_mod
 
 
@@ -301,7 +303,6 @@ class PollTests(EnvTestCase):
 
 class HousekeepingTests(EnvTestCase):
     def test_stale_lock_files_are_removed(self):
-        from local_autoreviewer import maintenance, pipeline
         svc = self.services()
         conn = svc.connect()
         ids = []
@@ -323,6 +324,69 @@ class HousekeepingTests(EnvTestCase):
         self.assertFalse(pipeline.foreground_lock_path(self.state, finished).exists())
         self.assertTrue(pipeline.foreground_lock_path(self.state, active).exists())
         self.assertTrue(pipeline.foreground_lock_path(self.state, 99).exists())
+
+    def stopped_job(self, svc, number, *, repo=REPO, **times):
+        """A superseded job with a checkout and context on disk, and only these times set. Returns its paths."""
+        conn = svc.connect()
+        with db.transaction(conn):
+            job_id = db.insert_job(conn, repo=repo, number=number, head_sha="a" * 40, base_ref="main", agent="claude",
+                                   model="", source="poll", not_before=0, now=times.pop("created_at", self.clock()))
+            db.update_job(conn, job_id, status="superseded", **times)
+        conn.close()
+        paths = pipeline.job_paths(self.state, job_id)
+        for directory in (paths.worktree, paths.context, paths.out):
+            Path(directory).mkdir(parents=True)
+        return paths
+
+    # Bugs caught: 0, False positives: 0
+    def test_jobs_stopped_without_a_finish_time_expire_too(self):
+        """Older versions ended a queued or waiting job without finished_at, so its checkout was never deleted."""
+        svc = self.services()
+        expired = self.clock() - svc.config.service.retain_jobs - 1
+        ran = self.stopped_job(svc, 1, created_at=expired - 60, started_at=expired)
+        recent = self.stopped_job(svc, 2, created_at=expired, started_at=self.clock() - 60)
+        maintenance.housekeeping(svc)
+        self.assertFalse(Path(ran.worktree).exists())
+        self.assertFalse(Path(ran.context).exists())
+        self.assertTrue(Path(ran.out).is_dir())
+        self.assertTrue(Path(recent.worktree).is_dir())  # its last run is within retain_jobs
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_git_failure_on_one_mirror_does_not_stop_housekeeping(self):
+        svc = self.services()
+        broken, healthy = "alice/broken", "alice/healthy"
+        expired = self.clock() - svc.config.service.retain_jobs - 1
+        checkouts = [self.stopped_job(svc, n, repo=repo, finished_at=expired)
+                     for n, repo in enumerate((broken, broken, healthy))]
+        conn = svc.connect()
+        with db.transaction(conn):
+            for repo in (broken, healthy, "alice/unused"):  # unused: no jobs, so git first fails while pruning it
+                conn.execute("INSERT INTO prs (repo, number, state, is_draft, head_sha, base_ref, author,"
+                             " head_changed_at, last_seen_at) VALUES (?, 1, 'closed', 0, 'a', 'main', 'alice', 0, 0)",
+                             (repo,))
+        conn.close()
+        mirrors = {repo: str(svc.git.ensure_mirror(self.state, repo)) for repo in (broken, healthy, "alice/unused")}
+        real_run, calls = svc.git.run, []
+
+        def run(args, **kwargs):
+            repo = next(repo for repo, mirror in mirrors.items() if mirror in args)
+            calls.append((repo, args[2]))
+            if repo != healthy:
+                raise GitError(f"git {args[0]} timed out")
+            return real_run(args, **kwargs)
+
+        with mock.patch.object(svc.git, "run", side_effect=run), \
+                self.assertLogs("local_autoreviewer.maintenance", "WARNING") as logs:
+            maintenance.housekeeping(svc)
+        for paths in checkouts:  # the files go even where git can't remove the checkout itself
+            self.assertFalse(Path(paths.worktree).exists())
+        self.assertIn((healthy, "gc"), calls)
+        # Each timeout takes minutes, so a mirror isn't tried again in the same run.
+        self.assertEqual([repo for repo, _ in calls if repo != healthy].count(broken), 1)
+        self.assertEqual(len([line for line in logs.output if "timed out" in line]), 2)
+        conn = svc.connect()
+        self.addCleanup(conn.close)
+        self.assertFalse(maintenance.due(conn, self.clock()))  # done for today: the next poll doesn't start over
 
 
 class ManualIngestTests(EnvTestCase):

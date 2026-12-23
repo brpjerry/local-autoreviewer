@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from . import db, pipeline, review
+from .gitops import GitError
 from .pipeline import job_paths
 
 log = logging.getLogger(__name__)
@@ -51,10 +52,12 @@ def housekeeping(svc):
     now = svc.now()
     try:
         cutoff = now - svc.config.service.retain_jobs
+        # A job stopped while queued or waiting had no finished_at in older versions: go by when it last started.
         rows = conn.execute(
-            f"SELECT id, repo FROM jobs WHERE finished_at IS NOT NULL AND finished_at < ? "
+            "SELECT id, repo FROM jobs WHERE COALESCE(finished_at, started_at, created_at) < ? "
             f"AND status NOT IN ({','.join('?' * len(db.ACTIVE))})", (cutoff, *db.ACTIVE)).fetchall()
         removed = 0
+        failed = set()  # mirrors git failed on: left alone until the next run, as each timeout takes minutes
         for row in rows:
             # The checkout and context go; out/ (the agent's output and the review) is kept for analysis, with
             # the PR's title and description as reviewed (pr.json), which tools/replay uses.
@@ -63,8 +66,14 @@ def housekeeping(svc):
                 continue
             context_can_go = _keep_pr_json(paths)
             mirror = svc.git.mirror_path(svc.state, row["repo"])
-            if Path(paths.worktree).exists() and mirror.exists():
-                svc.git.remove_worktree(mirror, paths.worktree)
+            if Path(paths.worktree).exists() and mirror.exists() and mirror not in failed:
+                try:
+                    svc.git.remove_worktree(mirror, paths.worktree)
+                except (GitError, OSError) as exc:  # the files still go, below; a later prune drops git's record
+                    if isinstance(exc, GitError):
+                        failed.add(mirror)
+                    log.warning("job %s: could not remove the checkout with git (%s); deleting its files", row["id"],
+                                exc)
             shutil.rmtree(paths.worktree, ignore_errors=True)
             if context_can_go:
                 shutil.rmtree(paths.context, ignore_errors=True)
@@ -74,17 +83,13 @@ def housekeeping(svc):
         mirrors = 0
         for repo in {r["repo"] for r in conn.execute("SELECT DISTINCT repo FROM prs")}:
             mirror = svc.git.mirror_path(svc.state, repo)
-            if not mirror.exists():
+            if not mirror.exists() or mirror in failed:
                 continue
-            closed = {r["number"] for r in conn.execute(
-                "SELECT number FROM prs WHERE repo=? AND state='closed'", (repo,))}
-            active = {r["number"] for r in conn.execute(
-                f"SELECT DISTINCT number FROM jobs WHERE repo=? AND status IN ({','.join('?' * len(db.ACTIVE))})",
-                (repo, *db.ACTIVE))}
-            for number in (svc.git.pr_numbers_with_refs(mirror) & closed) - active:
-                svc.git.delete_pr_refs(mirror, number)
-            svc.git.run(["-C", str(mirror), "worktree", "prune"], check=False)
-            svc.git.run(["-C", str(mirror), "gc", "--auto", "--quiet"], check=False)
+            try:
+                _prune_mirror(conn, svc, repo, mirror)
+            except (GitError, OSError) as exc:
+                log.warning("%s: could not prune the mirror (%s); the next housekeeping tries again", repo, exc)
+                continue
             mirrors += 1
         with db.transaction(conn):
             db.kv_set(conn, "last_housekeeping", now)
@@ -92,6 +97,19 @@ def housekeeping(svc):
                  "pruned %d mirror(s)", removed, recorded, mirrors)
     finally:
         conn.close()
+
+
+def _prune_mirror(conn, svc, repo, mirror):
+    """Drop the refs of closed PRs with no active job, and what git no longer needs."""
+    closed = {r["number"] for r in conn.execute(
+        "SELECT number FROM prs WHERE repo=? AND state='closed'", (repo,))}
+    active = {r["number"] for r in conn.execute(
+        f"SELECT DISTINCT number FROM jobs WHERE repo=? AND status IN ({','.join('?' * len(db.ACTIVE))})",
+        (repo, *db.ACTIVE))}
+    for number in (svc.git.pr_numbers_with_refs(mirror) & closed) - active:
+        svc.git.delete_pr_refs(mirror, number)
+    svc.git.run(["-C", str(mirror), "worktree", "prune"], check=False)
+    svc.git.run(["-C", str(mirror), "gc", "--auto", "--quiet"], check=False)
 
 
 def _remove_stale_locks(conn, svc):
