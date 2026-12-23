@@ -173,7 +173,7 @@ The known gap is that Codex **can read outside the checkout**. Set `[agents.code
 
 **Antigravity (`agy`)** runs `agy --mode plan --sandbox --add-dir <context>` with session-only `--settings` fixed in code (`agentMode: "plan"`, `enableTerminalSandbox: true`, `toolPermission: "request-review"`, empty `allow`/`ask`, and explicit deny rules for `command(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)` and `mcp(*)`):
 - shell commands and file writes are denied (and web/MCP tools are in the deny list); the review prompt itself is passed via a file in the job's private context directory rather than on the command line;
-- like Codex, its file-reading tool **can read outside the checkout**, so reviews are scanned for credentials (including Google OAuth token patterns) before posting.
+- like Codex, its file-reading tool **can read outside the checkout**, so reviews are scanned for credentials (agy's own login and Google OAuth token patterns included) before posting.
 
 **The checkout:**
 - The PR's own agent files are deleted: `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.claude/`, `.codex/`, `.agents/`, `.agent/`, `_agents/`, `_agent/`, `.opencode/`, `.mcp.json` and `opencode.json(c)`, case-insensitively, at any depth. The base branch's `CLAUDE.md`/`AGENTS.md` can be passed along as reference text (`project_docs`).
@@ -193,7 +193,7 @@ The known gap is that Codex **can read outside the checkout**. Set `[agents.code
 **Before posting:**
 - The duplicate check runs the agent with the same locked-down flags and config as its review, in the same checkout.
 - The review is rebuilt from structured output. HTML comments are escaped, @mentions neutralized, embedded images dropped, and the body capped at 65,536 characters.
-- It is scanned for credential patterns (each review, and again the merged post), and for exact, base64, hex and reversed copies of the GitHub and Forgejo tokens and the local Claude, Codex and opencode credentials (opencode's are read from its database, yours and the reviews'). A match marks the job `blocked`, and nothing is posted.
+- It is scanned for credential patterns (each review, and again the merged post), and for exact, base64, hex and reversed copies of the GitHub and Forgejo tokens and the local Claude, Codex, opencode and Antigravity credentials (opencode's are read from its database, yours and the reviews'; Antigravity's from `~/.gemini/antigravity-cli/antigravity-oauth-token`, unless agy keeps its login in the system keyring, which no reviewer can reach). A match marks the job `blocked`, and nothing is posted.
 - The PR head is re-checked immediately before posting, so a review of a superseded commit is never posted.
 
 ## Files

@@ -4,6 +4,7 @@ import contextlib
 import fcntl
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -13,7 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import OWNER, REPO, EnvTestCase, agent_command, git, make_config
+from tests.helpers import OWNER, REPO, EnvTestCase, agent_command, git, make_config, write_agy_login
+from local_autoreviewer import __main__ as cli
 from local_autoreviewer import db, events, pipeline, review, stats
 from local_autoreviewer.config import ConfigWatcher
 from local_autoreviewer.github import GitHubError
@@ -334,6 +336,18 @@ class PipelineTests(EnvTestCase):
         self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "blocked")
         self.assertEqual(self.github.posted, [])
         self.assertIn("github-token", self.job(svc, job_id)["reason"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_an_encoded_antigravity_login_blocks_posting(self):
+        """agy's reviewer can read its own login outside the checkout; no pattern matches a base64 copy of it."""
+        home = self.tmp / "home"
+        write_agy_login(home)
+        svc, (job_id,) = self.queue(make_config(self.tmp, agy="leak_agy_login"), agents=("agy",))
+        with mock.patch.dict(os.environ, {"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share")}):
+            svc.secrets = lambda: cli.local_secrets(self.state)
+            self.assertEqual(pipeline.run_job(svc, job_id, pipeline.CancelToken()), "blocked")
+        self.assertEqual(self.github.posted, [])
+        self.assertRegex(self.job(svc, job_id)["reason"], "known-secret-[0-9]+-base64")
 
     def test_known_secret_blocks_posting(self):
         svc, (job_id,) = self.queue()

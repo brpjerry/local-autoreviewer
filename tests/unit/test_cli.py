@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import base64
 import contextlib
 import io
 import os
@@ -7,8 +8,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import ROOT  # noqa: F401  (puts src/ on sys.path)
+from tests.helpers import write_agy_login  # (importing helpers puts src/ on sys.path)
 from local_autoreviewer import __main__ as cli
+from local_autoreviewer import leakscan
 
 
 class CliTests(unittest.TestCase):
@@ -38,6 +40,39 @@ class CliTests(unittest.TestCase):
                 cli.main(["--version"])
         self.assertEqual(exit_.exception.code, 0)
         self.assertEqual(out.getvalue(), "local-autoreviewer dev\n")
+
+
+class AntigravityLoginTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name, "home")
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    # Bugs caught: 0, False positives: 0
+    def test_the_scan_knows_every_form_of_antigravitys_login(self):
+        logins = write_agy_login(self.home)
+        secrets = cli.local_secrets(self.home / "state")
+        for secret in logins:
+            for form, text in (("exact", secret), ("reversed", secret[::-1]),
+                               ("base64", base64.b64encode(secret.encode()).decode()),
+                               ("hex", secret.encode().hex())):
+                with self.subTest(secret=secret, form=form):
+                    self.assertTrue(any(hit.endswith(f"-{form}") for hit in leakscan.scan(f"See {text}.", secrets)))
+        # The account's address is in the same file, but a review may mention it.
+        self.assertEqual(leakscan.scan("Reported by someone@example.com.", secrets), [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_missing_or_unreadable_login_is_skipped(self):
+        self.assertEqual(cli.local_secrets(self.home / "state"), [])
+        write_agy_login(self.home)
+        path = self.home / ".gemini/antigravity-cli/antigravity-oauth-token"
+        for contents in (b"", b"not json", b"\xff\xfe\x00"):
+            path.write_bytes(contents)
+            with self.subTest(contents=contents):
+                self.assertEqual(cli.local_secrets(self.home / "state"), [])
 
 
 class OpencodeCliTests(unittest.TestCase):
