@@ -6,7 +6,7 @@ It needs no inbound connectivity: a systemd timer polls GitHub (and your Forgejo
 
 ```text
 poll.timer → poll → events → ingest (your PRs, no drafts, dedupe, settle, supersede) → job queue
-worker → fetch PR head → checkout (agent files removed) → claude -p / codex exec / opencode run (limited scope)
+worker → fetch PR head → checkout (agent files removed) → claude -p / codex exec / opencode run / agy -p (limited scope)
        → render → token scan
        → wait for the other agent's review → duplicate check → one post
 ```
@@ -225,7 +225,7 @@ The tests run offline. They use fake agent executables (`tests/fakes/fake_agent.
 The opt-in `tests/integration/test_real_agents.py` runs the real CLIs and uses a little subscription quota:
 
 ```sh
-LOCAL_AUTOREVIEWER_REAL_AGENTS=claude,codex,opencode python3 -m unittest tests.integration.test_real_agents
+LOCAL_AUTOREVIEWER_REAL_AGENTS=claude,codex,opencode,agy python3 -m unittest tests.integration.test_real_agents
 ```
 
 To run the service from this repository instead of the installed package, so a change goes live in seconds:
@@ -249,7 +249,6 @@ Contributor and agent conventions are in [AGENTS.md](AGENTS.md).
 
 Not built yet:
 - a webhook receiver (HMAC-verified, behind a tunnel) as a second trigger next to polling;
-- inline line comments;
 - a GitHub App identity;
 - a container runner, which would be needed before reviewing untrusted PRs.
 

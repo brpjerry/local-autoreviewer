@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Opt-in: run the real claude/codex/opencode CLIs through the real pipeline (fake GitHub, local git remote).
+"""Opt-in: run the real claude/codex/opencode/agy CLIs through the real pipeline (fake GitHub, local git remote).
 
-    LOCAL_AUTOREVIEWER_REAL_AGENTS=claude,codex,opencode python3 -m unittest tests.integration.test_real_agents
+    LOCAL_AUTOREVIEWER_REAL_AGENTS=claude,codex,opencode,agy python3 -m unittest tests.integration.test_real_agents
 
 Uses a little subscription quota (Claude: haiku; Codex: low effort). Codex reviews use the
 dedicated review CODEX_HOME, so run `local-autoreviewer codex-login` first, or point
 LOCAL_AUTOREVIEWER_TEST_CODEX_HOME at an existing logged-in CODEX_HOME. opencode runs in a fresh home of its own
-with a free model, which needs no login (LOCAL_AUTOREVIEWER_TEST_OPENCODE_MODEL picks another).
+with a free model, which needs no login (LOCAL_AUTOREVIEWER_TEST_OPENCODE_MODEL picks another). agy uses your own
+login (LOCAL_AUTOREVIEWER_TEST_AGY_MODEL picks its model).
 """
 
 import json
@@ -39,7 +40,7 @@ FILES = {
 }
 
 
-@unittest.skipUnless(ENABLED, "set LOCAL_AUTOREVIEWER_REAL_AGENTS=claude,codex to run real agents")
+@unittest.skipUnless(ENABLED, "set LOCAL_AUTOREVIEWER_REAL_AGENTS=claude,codex,opencode,agy to run real agents")
 class RealAgentTests(EnvTestCase):
     def setUp(self):
         super().setUp()
