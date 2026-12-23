@@ -1531,6 +1531,45 @@ class WorkerTests(EnvTestCase):
                 token.cancel("the test is over")
             self.join_jobs(worker)
 
+    def claimed(self, svc, worker):
+        """Claim without running the reviews: {agent: [PR numbers]} of what the worker then runs."""
+        with mock.patch.object(Worker, "_run_job"):
+            worker.claim(svc)
+            for thread, _token, _agent in worker.threads.values():
+                thread.join(5)
+        conn = svc.connect()
+        number = {r["id"]: r["number"] for r in conn.execute("SELECT id, number FROM jobs")}
+        conn.close()
+        running = {}
+        for job_id, (_t, _c, agent) in sorted(worker.threads.items()):
+            running.setdefault(agent, []).append(number[job_id])
+        return running
+
+    def three_prs(self, svc):
+        for number in (3, 4):
+            head = self.remote.open_pr(number, {f"src/pr{number}.py": "x = 1\n"})
+            self.github.set_pr(number, head)
+            self.enqueue(svc, number=number, head=head)
+        self.enqueue(svc)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_reviewer_runs_up_to_its_max_parallel_reviews_at_once(self):
+        svc = self.services(make_config(self.tmp, agents=("claude", "codex"), further={"codex": {"max_parallel": 2}}))
+        self.three_prs(svc)  # PRs 3, 4 and 2, each queued for both
+        worker = Worker(lambda c: svc, None)
+        self.assertEqual(self.claimed(svc, worker), {"claude": [3], "codex": [3, 4]})
+        self.assertEqual(self.claimed(svc, worker), {"claude": [3], "codex": [3, 4]})  # all busy: nothing new
+        worker.reap()  # the reviews ended: each reviewer takes its next ones
+        self.assertEqual(self.claimed(svc, worker), {"claude": [4], "codex": [2]})
+
+    # Bugs caught: 0, False positives: 0
+    def test_max_running_limits_the_reviews_of_all_reviewers_together(self):
+        svc = self.services(make_config(self.tmp, agents=("claude", "codex"), service={"max_running": 3},
+                                        further={"codex": {"max_parallel": 3}}))
+        self.three_prs(svc)
+        worker = Worker(lambda c: svc, None)
+        self.assertEqual(self.claimed(svc, worker), {"claude": [3], "codex": [3, 4]})
+
     def test_a_types_hold_holds_all_its_reviewers(self):
         further = {"codex-sol": {"model": "gpt-6.1-sol"}, "claude-sonnet": {"model": "sonnet"}}
         svc = self.services(make_config(self.tmp, agents=("claude", "claude-sonnet", "codex-sol", "codex"),

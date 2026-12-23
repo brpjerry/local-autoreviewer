@@ -216,9 +216,9 @@ class SmartReviewerLifecycleTests(EnvTestCase):
                          [("codex", "a", "superseded"), ("agy-neon", "b", "queued")])
         self.assertEqual(self.jobs(svc)[1]["fallback_agent"], "codex")
 
-    def two_opus_prs_for_codex(self):
+    def two_opus_prs_for_codex(self, **kwargs):
         """Two Claude-written PRs, both queued for codex, whose week has the most room per day."""
-        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES)
+        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES, **kwargs)
         now, day, week = self.clock(), 86400, limits.WEEK
         self.plan_limits[make_agent(svc.config.agents["codex"], self.state).limits_key()] = [
             Limit("weekly", 50.0, now + day, "", week)]
@@ -290,6 +290,13 @@ class SmartReviewerLifecycleTests(EnvTestCase):
             conn.execute("UPDATE jobs SET review_recorded=1 WHERE number=2")
         conn.close()
         self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex"})
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_free_reviewer_takes_over_as_many_reviews_as_its_max_parallel(self):
+        svc = self.two_opus_prs_for_codex(further={"agy-neon": {"model": "gemini-4-neon-high", "max_parallel": 2}})
+        self.github.set_pr(3, "c" * 40, body="From: Claude Opus 5.5\n\nImplements Z.")
+        poll_mod.poll(svc)
+        self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex", 2: "agy-neon", 3: "agy-neon"})
 
     # Bugs caught: 0, False positives: 0
     def test_a_review_stays_queued_when_no_free_reviewer_is_ready_or_it_was_asked_of_one(self):
