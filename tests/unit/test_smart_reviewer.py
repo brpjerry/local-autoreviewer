@@ -299,6 +299,19 @@ class SmartReviewerLifecycleTests(EnvTestCase):
         self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex", 2: "agy-neon", 3: "agy-neon"})
 
     # Bugs caught: 0, False positives: 0
+    def test_a_reviewer_already_on_the_commit_does_not_take_it_over_again(self):
+        svc = self.two_opus_prs_for_codex(further={"agy-neon": {"model": "gemini-4-neon-high", "max_parallel": 2}})
+        conn = svc.connect()
+        with db.transaction(conn):  # agy-neon asked for PR 2 by name, too
+            events.ingest(conn, svc.config, events.PrEvent(
+                repo=REPO, number=2, action="opened", head_sha="b" * 40, base_ref="main", is_draft=False,
+                author=OWNER, source="manual", agents=("agy-neon",)), now=self.clock(), token_owner=OWNER)
+        conn.close()
+        self.claim(svc, Worker(lambda c: svc, None))
+        self.assertEqual(sorted((j["number"], j["agent"], j["status"]) for j in self.jobs(svc)),
+                         [(1, "codex", "running"), (2, "agy-neon", "running"), (2, "codex", "queued")])
+
+    # Bugs caught: 0, False positives: 0
     def test_a_review_stays_queued_when_no_free_reviewer_is_ready_or_it_was_asked_of_one(self):
         svc = self.two_opus_prs_for_codex()
         now = self.clock()

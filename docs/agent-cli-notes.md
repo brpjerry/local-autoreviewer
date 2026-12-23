@@ -9,6 +9,7 @@ Method: a throwaway repo with planted root and nested `CLAUDE.md` files, an `AGE
 | Check | Result |
 | --- | --- |
 | Auth | Works with an existing OAuth (subscription) login (`apiKeySource: none`). Note: `--bare` would refuse OAuth logins, so it isn't used. |
+| Concurrency | Checked on 2026-12-22 against **claude-code 2.1.346**: two `claude -p` sessions started together on one subscription login both succeeded while an interactive session ran on it too. Not checked: two sessions refreshing the token at the same moment, which can't be forced. |
 | Tools | The `init` event lists exactly `Glob`, `Grep`, `Read`, and `mcp_servers: []`. |
 | Reads outside the working dirs | Denied (`permission_denied`), for example `/etc/hostname` or a sibling directory. Directories passed with `--add-dir` are readable. |
 | CLAUDE.md, root and nested | Not auto-loaded. The model saw them only via Glob and treated them as data. |

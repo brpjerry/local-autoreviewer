@@ -139,7 +139,10 @@ class Worker:
         self._start_posts(svc, rows, self._post_waiting, "post")
 
     def _start_posts(self, svc, rows, target, name):
+        cap = svc.config.service.max_running
         for row in rows:
+            if cap and len(self.threads) >= cap:
+                return  # the rest stay due for a later tick
             if row["id"] in self.threads:
                 continue  # one of our job threads is posting it right now
             if row["source"] == db.FOREGROUND:
@@ -252,21 +255,26 @@ class Worker:
         day = start_of_local_day(now)
         conn = svc.connect()
         try:
-            for agent in list(free):
-                while free.get(agent) and total != 0:
-                    with db.transaction(conn):
-                        held = held_agents(svc.state)  # under the write lock: see held_agents
-                        if {agent, agent_type(agent), "all"} & held or self._capped(conn, svc, agent, day):
-                            break
-                        job = conn.execute(
-                            "SELECT * FROM jobs WHERE status='queued' AND agent=? AND not_before<=? AND source!=?"
-                            " ORDER BY not_before, id LIMIT 1", (agent, now, db.FOREGROUND)).fetchone()
-                        if job is None:
-                            break
-                        db.update_job(conn, job["id"], status="running", started_at=now, cancel_requested=0)
-                    self._start(svc, job["id"], agent)
-                    free[agent] -= 1
-                    total = None if total is None else total - 1
+            # The oldest due review of any reviewer with room first, so under max_running no reviewer starves another.
+            while free and total != 0:
+                with db.transaction(conn):
+                    job = conn.execute(
+                        f"SELECT id, agent FROM jobs WHERE status='queued' AND agent IN ({','.join('?' * len(free))})"
+                        " AND not_before<=? AND source!=? ORDER BY not_before, id LIMIT 1",
+                        (*free, now, db.FOREGROUND)).fetchone()
+                    if job is None:
+                        break
+                    agent = job["agent"]
+                    held = held_agents(svc.state)  # under the write lock: see held_agents
+                    if {agent, agent_type(agent), "all"} & held or self._capped(conn, svc, agent, day):
+                        del free[agent]
+                        continue
+                    db.update_job(conn, job["id"], status="running", started_at=now, cancel_requested=0)
+                self._start(svc, job["id"], agent)
+                free[agent] -= 1
+                if not free[agent]:
+                    del free[agent]
+                total = None if total is None else total - 1
             self.stand_in(svc, conn, now, day)
         finally:
             conn.close()
@@ -306,7 +314,9 @@ class Worker:
                 continue  # don't read limits for nothing
             # Read before the write lock (see smart_headroom); per process, readings are kept for minutes.
             headroom = pipeline.smart_headroom(svc, repo_cfg, now, agents=candidates)
-            while (agent := smart.stand_in(body, row["agent"], free, headroom)) is not None:
+            eligible = set(candidates)
+            while (agent := smart.stand_in(body, row["agent"], eligible, headroom)) is not None:
+                eligible.remove(agent)
                 with db.transaction(conn):
                     held = held_agents(svc.state)  # under the write lock: see held_agents
                     if {agent, agent_type(agent), "all"} & held or self._capped(conn, svc, agent, day):
@@ -316,6 +326,10 @@ class Worker:
                                        (row["id"], row["agent"])).fetchone()
                     if job is None:
                         break  # cancelled or superseded meanwhile
+                    if any(other["head_sha"] == job["head_sha"] and other["base_ref"] == job["base_ref"]
+                           and not db.is_trial(other)
+                           for other in db.active_jobs(conn, job["repo"], job["number"], agent)):
+                        continue  # it already reviews this commit (asked by name): the next-best, if any
                     db.update_job(conn, job["id"], agent=agent, model=svc.config.agents[agent].model,
                                   fallback_agent=job["agent"], status="running", started_at=now, cancel_requested=0,
                                   session_id=None, scope_unit=None, usage_json=None,

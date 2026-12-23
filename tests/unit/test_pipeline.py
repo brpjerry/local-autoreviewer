@@ -1570,6 +1570,38 @@ class WorkerTests(EnvTestCase):
         worker = Worker(lambda c: svc, None)
         self.assertEqual(self.claimed(svc, worker), {"claude": [3], "codex": [3, 4]})
 
+    # Bugs caught: 0, False positives: 0
+    def test_under_max_running_the_oldest_review_goes_first_whoever_runs_it(self):
+        svc = self.services(make_config(self.tmp, agents=("claude", "codex"), service={"max_running": 1},
+                                        further={"claude": {"max_parallel": 3}}))
+        self.three_prs(svc)  # PR 3 for claude, then for codex, then PR 4 for both, then PR 2
+        worker = Worker(lambda c: svc, None)
+        order = []
+        for _ in range(3):
+            order.append(self.claimed(svc, worker))
+            worker.reap()
+        self.assertEqual(order, [{"claude": [3]}, {"codex": [3]}, {"claude": [4]}])  # never all of claude's first
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_reviewer_with_room_stops_at_its_daily_cap(self):
+        svc = self.services(make_config(self.tmp, agents=("codex",), service={"max_reviews_per_day": 2},
+                                        further={"codex": {"max_parallel": 3}}))
+        self.three_prs(svc)
+        self.assertEqual(self.claimed(svc, Worker(lambda c: svc, None)), {"codex": [3, 4]})
+
+    # Bugs caught: 0, False positives: 0
+    def test_posts_wait_for_room_under_max_running(self):
+        svc = self.services(make_config(self.tmp, service={"max_running": 2}))
+        worker = Worker(lambda c: svc, None)
+        worker.threads[99] = (threading.Thread(target=lambda: None), None, "claude")  # a review running
+        posted = []
+        rows = [{"id": 1, "source": "poll", "agent": "codex"}, {"id": 2, "source": "poll", "agent": "codex"}]
+        worker._start_posts(svc, rows, lambda svc, job_id: posted.append(job_id), "post")
+        for thread, _token, _agent in list(worker.threads.values())[1:]:
+            thread.join(5)
+        self.assertEqual(posted, [1])  # the second post waits for a later tick
+        self.assertEqual(sorted(worker.threads), [1, 99])
+
     def test_a_types_hold_holds_all_its_reviewers(self):
         further = {"codex-sol": {"model": "gpt-6.1-sol"}, "claude-sonnet": {"model": "sonnet"}}
         svc = self.services(make_config(self.tmp, agents=("claude", "claude-sonnet", "codex-sol", "codex"),
