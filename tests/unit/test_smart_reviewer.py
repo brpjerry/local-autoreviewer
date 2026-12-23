@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import contextlib
+import fcntl
 import io
 import unittest
 from unittest import mock
@@ -242,10 +243,53 @@ class SmartReviewerLifecycleTests(EnvTestCase):
     # Bugs caught: 0, False positives: 0
     def test_a_review_queued_for_a_busy_reviewer_goes_to_a_free_one(self):
         svc = self.two_opus_prs_for_codex()
+        reads, read = [], svc.limits
+        svc.limits = lambda agent, at: reads.append(agent.limits_key()) or read(agent, at)
         self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex", 2: "agy-neon"})  # never claude, for Claude's own PR
+        self.assertEqual(reads, ["agy"])  # only the free reviewer's limits
         moved = self.jobs(svc, "number=2")[0]
         self.assertEqual((moved["agent"], moved["model"], moved["fallback_agent"]),
                          ("agy-neon", "gemini-4-neon-high", "codex"))  # a used-up limit hands it back
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_held_stand_in_passes_the_review_to_the_next_free_reviewer(self):
+        svc = self.make_smart_svc(smart_reviewer=RANKED_RULES)
+        self.github.set_pr(1, "a" * 40, body="No tag")
+        self.github.set_pr(2, "b" * 40, body="No tag")
+        poll_mod.poll(svc)  # untagged, nothing known: the fallback, codex, then agy-neon, then claude
+        self.assertEqual([j["agent"] for j in self.jobs(svc)], ["codex", "codex"])
+        (self.state / "holds").mkdir()
+        with open(self.state / "holds" / "test.lock", "w") as hold:
+            fcntl.flock(hold, fcntl.LOCK_EX)
+            hold.write("agy-neon")
+            hold.flush()
+            self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex", 2: "claude"})
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_requeued_review_changes_hands_without_its_earlier_run(self):
+        svc = self.two_opus_prs_for_codex()
+        conn = svc.connect()
+        with db.transaction(conn):  # PR 2 ran on codex before a restart put it back in the queue
+            conn.execute("UPDATE jobs SET session_id='codex-session', scope_unit='unit-2', usage_json='{}',"
+                         " rerun=0 WHERE number=2")
+            # agy-neon reviewed this head before, as when a body edit routed it there and back.
+            conn.execute("INSERT INTO jobs (repo, number, head_sha, base_ref, agent, source, status, not_before,"
+                         " created_at, rerun) SELECT repo, number, head_sha, base_ref, 'agy-neon', source, 'cancelled',"
+                         " not_before, created_at, 0 FROM jobs WHERE number=2")
+        conn.close()
+        self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex", 2: "agy-neon"})
+        moved = self.jobs(svc, "number=2 AND status='running'")[0]
+        self.assertEqual((moved["session_id"], moved["scope_unit"], moved["usage_json"], moved["rerun"]),
+                         (None, None, None, 1))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_review_whose_findings_are_recorded_stays_with_its_reviewer(self):
+        svc = self.two_opus_prs_for_codex()
+        conn = svc.connect()
+        with db.transaction(conn):
+            conn.execute("UPDATE jobs SET review_recorded=1 WHERE number=2")
+        conn.close()
+        self.assertEqual(self.claim(svc, Worker(lambda c: svc, None)), {1: "codex"})
 
     # Bugs caught: 0, False positives: 0
     def test_a_review_stays_queued_when_no_free_reviewer_is_ready_or_it_was_asked_of_one(self):
